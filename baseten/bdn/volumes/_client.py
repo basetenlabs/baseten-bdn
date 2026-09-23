@@ -50,7 +50,6 @@ from baseten.bdn.volumes._errors import (
     VolumeAPIError,
     VolumeConnectionError,
     VolumeDestinationError,
-    VolumeIntegrityError,
     VolumeProtocolError,
     VolumeRefError,
     VolumeUnsupportedError,
@@ -78,7 +77,9 @@ from baseten.bdn.volumes._models import (
     VolumeVersionDetail,
     VolumeVersionListing,
 )
+from baseten.bdn.volumes._reader import VolumeFileReader
 from baseten.bdn.volumes._ref import VolumeRef, VolumeRefLevel
+from baseten.bdn.volumes._version import Version, object_key
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -397,6 +398,60 @@ class VolumeClient:
             ],
         )
 
+    def open(self, ref: str | VolumeRef) -> VolumeFileReader:
+        """Open the file ``ref`` names for reading, without writing anything to disk.
+
+        The ref's path must name a regular file, or a symlink that leads to
+        one inside the version; a head or tag is resolved once, and the
+        reader's ``version_ref`` pins what is read. The reader streams the
+        file in bounded memory; see :class:`VolumeFileReader`. Close it, or use
+        it as a context manager, to stop fetching early.
+
+        Raises:
+            VolumeRefError: ``ref`` carries no path, or only ``/``.
+            VolumePathError: The path names nothing, a directory, or a symlink
+                whose target escapes the version or leads to no file.
+            VolumeIntegrityError: The chunkmap failed its digest check; a
+                chunk that fails its check raises from the read that reaches it.
+            VolumeAPIError: The Baseten API or cannery rejected a request.
+            VolumeStorageError: The origin bucket refused an object read.
+            VolumeUnsupportedError: The volume uses slabmap files.
+        """
+        parsed = _volume_or_point(ref)
+        if parsed.path is None or parsed.path == "/":
+            raise VolumeRefError(
+                f"ref {parsed} names no file to read; add the path of a file within "
+                f"the version, as in '{parsed.without_path()}/config.json'"
+            )
+        version = self._open_version(parsed)
+        contained = _manifest.ContainedPaths(version.manifest.entries)
+        entry = contained.file_at(parsed.path)
+        return VolumeFileReader(
+            version,
+            _manifest.public_entry(entry),
+            version.chunks(entry),
+            max_concurrency=self._options.max_concurrency,
+            max_bytes_in_flight=self._options.max_bytes_in_flight,
+        )
+
+    def read_bytes(self, ref: str | VolumeRef) -> bytes:
+        """The whole verified content of the file ``ref`` names, held in memory.
+
+        Raises what :meth:`open` and reading do.
+        """
+        with self.open(ref) as source:
+            return source.read()
+
+    def read_text(
+        self, ref: str | VolumeRef, *, encoding: str = "utf-8", errors: str = "strict"
+    ) -> str:
+        """The file ``ref`` names, verified and then decoded with ``encoding`` and ``errors``.
+
+        Raises what :meth:`read_bytes` does, and :class:`UnicodeDecodeError`
+        when the bytes do not decode under ``errors="strict"``.
+        """
+        return self.read_bytes(ref).decode(encoding, errors)
+
     def pull(
         self,
         ref: str | VolumeRef,
@@ -690,11 +745,11 @@ class VolumeClient:
                 namespace=namespace, limit=_PAGE_LIMIT, cursor=page.pagination.cursor
             )
 
-    def _open_version(self, ref: VolumeRef) -> _Version:
+    def _open_version(self, ref: VolumeRef) -> Version:
         """Resolve ``ref`` once and read the manifest of the version it names."""
         resolution = self._resolve(ref)
         store = self._object_store(ref, resolution)
-        return _Version(
+        return Version(
             ref=ref.pinned(resolution.resolved.origin_digest),
             org_id=resolution.resolved.org_id,
             store=store,
@@ -712,7 +767,7 @@ class VolumeClient:
         self, store: _s3.ObjectStore, ref: VolumeRef, resolution: ResolveResponse
     ) -> Manifest:
         resolved = resolution.resolved
-        key = _object_key(resolved.org_id, ref.namespace, resolved.target.relative_key)
+        key = object_key(resolved.org_id, ref.namespace, resolved.target.relative_key)
         document = self._fetch_manifest_document(
             store, key, resolved.origin_digest, expect_shard=False
         )
@@ -723,7 +778,7 @@ class VolumeClient:
                 shard_ref,
                 self._fetch_manifest_document(
                     store,
-                    _object_key(
+                    object_key(
                         resolved.org_id, ref.namespace, relative_key(shard_ref.digest)
                     ),
                     shard_ref.digest,
@@ -762,21 +817,6 @@ class VolumeClient:
         return document
 
 
-@dataclass(frozen=True)
-class _Version:
-    """One resolved version: its pin, where its objects live, and its manifest."""
-
-    ref: VolumeRef
-    """The volume pinned to this version, with no path."""
-
-    org_id: str
-    store: _s3.ObjectStore
-    manifest: Manifest
-
-    def key(self, relative_key: str) -> str:
-        return _object_key(self.org_id, self.ref.namespace, relative_key)
-
-
 class _CredentialSource:
     """Current origin credentials, re-resolved before they expire or when the bucket rejects them."""
 
@@ -807,13 +847,12 @@ class _Materializer:
 
     def __init__(
         self,
-        version: _Version,
+        version: Version,
         root: Path,
         layout: _manifest.Layout,
         options: VolumeClientOptions,
     ) -> None:
         self._version = version
-        self._store = version.store
         self._root = root
         self._layout = layout
         self._options = options
@@ -902,93 +941,19 @@ class _Materializer:
             return sum(fetch.result() for fetch in fetches), len(fetches)
 
     def _plan_file(self, entry: FileEntry) -> tuple[Path, list[ChunkEntry]]:
+        chunks = self._version.chunks(entry)
         path = self._join(entry.clean_path)
-        if isinstance(entry, ChunkFileEntry):
-            _materialize.create_file(path, entry.size)
-            # An empty file's chunk is the empty digest; nothing to fetch.
-            return path, [entry.chunk] if entry.chunk.length else []
-        if entry.is_binary:
-            chunks = self._read_binary_chain(entry)
-        else:
-            data = self._get_chunkmap_object(
-                entry.target.relative_key, entry.digest, binary=False
-            )
-            chunks = _manifest.parse_chunkmap(data, entry.size, sparse=entry.sparse)
         _materialize.create_file(path, entry.size)
-        return path, list(chunks)
-
-    def _get_chunkmap_object(
-        self, relative_key: str, digest: str, *, binary: bool
-    ) -> bytes:
-        """GET a chunkmap object; the writer may store one under a chunk Content-Type.
-
-        The format is the file record's (``binary``); its bytes must agree, which
-        parsing enforces (a ``CMAP`` magic or JSONL lines).
-        """
-        body, content_type = self._store.get(self._key(relative_key))
-        as_chunk = _s3.content_kind(content_type) == "chunk"
-        return _s3.decode_object(
-            body,
-            content_type,
-            expected_kind="chunk" if as_chunk else "chunkmap",
-            expected_digest=digest,
-            versions=("v2",) if binary and not as_chunk else ("v1",),
-        )
-
-    def _read_binary_chain(self, entry: ChunkmapFileEntry) -> list[ChunkEntry]:
-        """Follow a binary chunkmap's ``next`` links, head first, one GET per segment."""
-        assert entry.content_size is not None
-        segments: list[_manifest.BinarySegment] = []
-        seen: set[str] = set()
-        digest: str | None = entry.digest
-        key = entry.target.relative_key
-        while digest is not None:
-            if digest in seen:
-                raise VolumeProtocolError(f"chunkmap chain cycles back to {digest}")
-            if len(segments) >= _manifest.MAX_CHUNKMAP_SEGMENTS:
-                raise VolumeProtocolError(
-                    f"chunkmap chain has more than {_manifest.MAX_CHUNKMAP_SEGMENTS} segments"
-                )
-            seen.add(digest)
-            data = self._get_chunkmap_object(key, digest, binary=True)
-            if not segments and len(data) != entry.head_size:
-                raise VolumeProtocolError(
-                    f"head chunkmap segment is {len(data)} bytes, "
-                    f"the file record says {entry.head_size}"
-                )
-            segment = _manifest.parse_binary_segment(data)
-            segments.append(segment)
-            digest = segment.next_digest
-            if digest is not None:
-                key = relative_key(digest)
-        return list(
-            _manifest.join_binary_chain(
-                segments, entry.content_size, sparse=entry.sparse
-            )
-        )
+        return path, chunks
 
     def _fetch_chunk(self, path: Path, chunk: ChunkEntry) -> int:
-        # Compressed body and decoded bytes coexist until the write, so the
-        # budget is charged for both copies.
         charge = 2 * chunk.length
         self._budget.acquire(charge)
         try:
-            body, content_type = self._store.get(self._key(chunk.target.relative_key))
-            data = _s3.decode_object(
-                body, content_type, expected_kind="chunk", expected_digest=chunk.digest
-            )
-            del body
-            if len(data) != chunk.length:
-                raise VolumeIntegrityError(
-                    f"chunk {chunk.digest} is {len(data)} bytes, the record says {chunk.length}"
-                )
-            _materialize.write_at(path, chunk.offset, data)
+            _materialize.write_at(path, chunk.offset, self._version.read_chunk(chunk))
             return chunk.length
         finally:
             self._budget.release(charge)
-
-    def _key(self, relative_key: str) -> str:
-        return self._version.key(relative_key)
 
 
 def _parse(ref: str | VolumeRef) -> VolumeRef:
@@ -1078,10 +1043,6 @@ def _version_fields(
         "tombstoned_at": version.tombstoned_at,
         "delete_after": version.delete_after,
     }
-
-
-def _object_key(org_id: str, namespace: str, relative_key: str) -> str:
-    return f"bdn/{org_id}/{namespace}/{relative_key}"
 
 
 def _staging_dir(dest: Path) -> Path:
