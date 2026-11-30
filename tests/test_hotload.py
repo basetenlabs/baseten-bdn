@@ -8,16 +8,21 @@ import pytest
 
 from baseten.bdn.hotload import (
     AsyncHotLoadClient,
+    AttachmentMode,
     AttachmentState,
+    CommittedVersion,
     HotLoadAPIError,
     HotLoadAttachError,
     HotLoadClient,
     HotLoadClientOptions,
+    HotLoadCommitError,
+    HotLoadCommitTimeoutError,
     HotLoadConnectionError,
     HotLoadError,
     HotLoadProtocolError,
     HotLoadTimeoutError,
     VolumeAttachment,
+    WriteState,
 )
 from tests.conftest import FakeTransport, Reply
 
@@ -270,6 +275,7 @@ def test_unknown_attachment_fields_are_ignored() -> None:
     "payload",
     [
         {**READY_ATTACHMENT, "state": "PREPARING"},
+        {key: value for key, value in READY_ATTACHMENT.items() if key != "target"},
         {
             key: value
             for key, value in READY_ATTACHMENT.items()
@@ -282,6 +288,7 @@ def test_unknown_attachment_fields_are_ignored() -> None:
     ids=[
         "unknown-state",
         "missing-field",
+        "read-without-pinned-source",
         "negative-revision",
         "not-an-object",
         "empty-body",
@@ -400,7 +407,7 @@ def test_reads_use_a_short_timeout_and_mutations_the_request_timeout() -> None:
 
     listing, health, attach = seen
     assert listing.read == health.read == 10.0
-    assert attach.read == 900.0
+    assert attach.read == pytest.approx(900.0)
     assert {timeout.connect for timeout in seen} == {5.0}
 
 
@@ -499,11 +506,6 @@ MOVED_ATTACHMENT = {
 }
 
 
-@pytest.fixture
-def no_in_flight_pause(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("baseten.bdn.hotload._client._IN_FLIGHT_POLL_INTERVAL_SEC", 0)
-
-
 def test_attach_on_a_held_target_returns_the_moved_attachment() -> None:
     fake = FakeTransport([Reply(202, READY_ATTACHMENT), Reply(202, MOVED_ATTACHMENT)])
     client = sync_client(fake)
@@ -516,9 +518,7 @@ def test_attach_on_a_held_target_returns_the_moved_attachment() -> None:
     assert fake.requests[1].body == {"source": f"{SOURCE}:v2", "target": "probe"}
 
 
-def test_attach_waits_out_a_move_in_flight_beyond_max_retries(
-    no_in_flight_pause: None,
-) -> None:
+def test_attach_waits_out_a_move_in_flight_beyond_max_retries() -> None:
     fake = FakeTransport([SWAP_IN_FLIGHT] * 5 + [Reply(202, MOVED_ATTACHMENT)])
 
     moved = sync_client(fake, max_retries=0).attach(f"{SOURCE}:v2", target="probe")
@@ -529,19 +529,40 @@ def test_attach_waits_out_a_move_in_flight_beyond_max_retries(
 
 
 def test_attach_stops_waiting_for_a_move_at_the_request_timeout(
-    no_in_flight_pause: None, monkeypatch: pytest.MonkeyPatch
+    clock: list[float],
 ) -> None:
-    clock = iter([0.0, 1.0, 2.0, 3.0])
-    monkeypatch.setattr(
-        "baseten.bdn.hotload._client.time.monotonic", lambda: next(clock)
-    )
     fake = FakeTransport([SWAP_IN_FLIGHT])
+    client = sync_client(fake, request_timeout_sec=2.5, retry_interval_sec=1)
 
     with pytest.raises(HotLoadAPIError) as raised:
-        sync_client(fake, request_timeout_sec=2.5).attach(SOURCE, target="probe")
+        client.attach(SOURCE, target="probe")
 
     assert raised.value.code == "SWAP_IN_FLIGHT"
     assert len(fake.requests) == 3
+    assert clock[0] == 2.0
+
+
+def test_attach_bounds_the_whole_call_by_the_request_timeout(
+    clock: list[float],
+) -> None:
+    read_timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        read_timeouts.append(request.extensions["timeout"]["read"])
+        clock[0] += 4
+        return httpx.Response(409, json=SWAP_IN_FLIGHT.body)
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(
+        http_client_override=http_client, request_timeout_sec=10, retry_interval_sec=0
+    )
+
+    with pytest.raises(HotLoadAPIError):
+        client.attach(SOURCE, target="probe")
+
+    assert read_timeouts == [10.0, 6.0, 2.0]
 
 
 def test_attach_does_not_retry_a_target_held_otherwise() -> None:
@@ -554,9 +575,7 @@ def test_attach_does_not_retry_a_target_held_otherwise() -> None:
     assert len(fake.requests) == 1
 
 
-async def test_async_attach_waits_out_a_move_in_flight(
-    no_in_flight_pause: None,
-) -> None:
+async def test_async_attach_waits_out_a_move_in_flight() -> None:
     fake = FakeTransport([SWAP_IN_FLIGHT] * 4 + [Reply(202, MOVED_ATTACHMENT)])
 
     moved = await async_client(fake, max_retries=0).attach(
@@ -565,3 +584,545 @@ async def test_async_attach_waits_out_a_move_in_flight(
 
     assert moved.pinned_source == MOVED_PINNED
     assert len(fake.requests) == 5
+
+
+# Writable shapes follow hotloadd's serde output: `mode` is present only when
+# writable, `pinned_source` is absent for an empty seed, `write` appears only
+# on the single-attachment GET, and 64-bit counts are decimal strings.
+WRITABLE_SOURCE = "bdn:hotload-smoke/writable:epoch-5"
+WRITABLE_ID = "vol_01K4WBCQ2M7N8P9R0S1T2V3W4X"
+COMMITTED_DIGEST = "b3:" + "a" * 64
+WRITABLE_ATTACHMENT: dict[str, Any] = {
+    "id": WRITABLE_ID,
+    "revision": 3,
+    "source": WRITABLE_SOURCE,
+    "target": "ckpt",
+    "path": "/bdn/mounts/ckpt",
+    "state": "READY",
+    "mode": "writable",
+}
+
+
+def write_block(state: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "state": state,
+        "files_open_for_write": 0,
+        "bytes_written": "20971520",
+        "bytes_dirty": "0",
+        "bytes_staged": "0",
+        "bytes_uploaded": "20971520",
+        "upload_rate_bytes_per_sec": "0",
+        **fields,
+    }
+
+
+COMMITTING = write_block("committing")
+COMMITTED = write_block(
+    "committed",
+    committed={"digest": COMMITTED_DIGEST, "sequence": "7", "tags": ["epoch-5"]},
+)
+VERSION = CommittedVersion(digest=COMMITTED_DIGEST, sequence=7, tags=("epoch-5",))
+
+
+def with_write(write: dict[str, Any] | None) -> Reply:
+    if write is None:
+        return Reply(200, WRITABLE_ATTACHMENT)
+    return Reply(200, {**WRITABLE_ATTACHMENT, "write": write})
+
+
+@pytest.fixture
+def no_commit_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("baseten.bdn.hotload._client._COMMIT_POLL_INTERVAL_SEC", 0)
+
+
+def test_writable_attach_sends_the_write_fields_and_parses_an_empty_seed() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT)])
+
+    attachment = sync_client(fake).attach(
+        WRITABLE_SOURCE,
+        target="ckpt",
+        mode="writable",
+        tag="epoch-5",
+        if_missing="empty",
+        on_abort="discard",
+        recovery_ttl_sec=3600,
+        durability="commit",
+        write_buffer_bytes=64 * 1024 * 1024,
+    )
+
+    assert attachment.mode is AttachmentMode.WRITABLE
+    assert attachment.pinned_source is None
+    assert attachment.write is None
+    (request,) = fake.requests
+    assert request.path == "/v1/hotload/volumes"
+    assert request.body == {
+        "mode": "writable",
+        "source": WRITABLE_SOURCE,
+        "target": "ckpt",
+        "tag": "epoch-5",
+        "if_missing": "empty",
+        "on_abort": "discard",
+        "recovery_ttl_sec": "3600",
+        "durability": "commit",
+        "write_buffer_bytes": "67108864",
+    }
+    assert len(request.headers["idempotency-key"]) == 32
+
+
+def test_writable_attach_leaves_unset_fields_to_the_daemon() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT)])
+
+    sync_client(fake).attach(WRITABLE_SOURCE, target="ckpt", mode="writable")
+
+    assert fake.requests[0].body == {
+        "mode": "writable",
+        "source": WRITABLE_SOURCE,
+        "target": "ckpt",
+    }
+
+
+def test_read_attachments_report_read_mode() -> None:
+    attachment = VolumeAttachment.model_validate(READY_ATTACHMENT)
+
+    assert attachment.mode is AttachmentMode.READ
+    assert attachment.write is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"tag": "epoch-5"}, "tag apply only to mode='writable'"),
+        ({"recovery_ttl_sec": 0}, "recovery_ttl_sec apply only"),
+        ({"privileged_xattrs": True}, "privileged_xattrs apply only"),
+        ({"mode": "writable", "include": ["*.json"]}, "no include or exclude"),
+        ({"mode": "writable", "exclude": ["*.md"]}, "no include or exclude"),
+        ({"mode": "rw"}, "mode must be"),
+    ],
+    ids=[
+        "tag-on-read",
+        "zero-ttl-on-read",
+        "xattrs-on-read",
+        "include-on-writable",
+        "exclude-on-writable",
+        "unknown-mode",
+    ],
+)
+def test_attach_refuses_arguments_its_mode_does_not_take(
+    kwargs: dict[str, Any], match: str
+) -> None:
+    fake = FakeTransport([Reply(202, READY_ATTACHMENT)])
+
+    with pytest.raises(ValueError, match=match):
+        sync_client(fake).attach(SOURCE, target="probe", **kwargs)
+    assert fake.requests == []
+
+
+def test_get_attachment_parses_the_write_block() -> None:
+    fake = FakeTransport(
+        [with_write(write_block("open", files_closing=1, write_buffer_bytes="16"))]
+    )
+
+    write = sync_client(fake).get_attachment(WRITABLE_ID).write
+
+    assert write is not None
+    assert write.state is WriteState.OPEN
+    assert write.bytes_written == 20971520
+    assert write.files_closing == 1
+    assert write.write_buffer_bytes == 16
+    assert write.committed is None
+
+
+def test_commit_posts_the_request_and_waits_for_the_version(
+    no_commit_pause: None,
+) -> None:
+    fake = FakeTransport(
+        [
+            Reply(202, COMMITTING),
+            with_write(COMMITTING),
+            with_write(None),  # the mount did not answer this read
+            with_write(COMMITTED),
+        ]
+    )
+
+    version = sync_client(fake).commit(
+        WRITABLE_ID,
+        tags=["epoch-5"],
+        update_head=True,
+        expect={"head": COMMITTED_DIGEST, "epoch-5": None},
+    )
+
+    assert version == VERSION
+    post, *polls = fake.requests
+    assert post.method == "POST"
+    assert post.path == f"/v1/hotload/volumes/{WRITABLE_ID}:commit"
+    assert post.body == {
+        "tags": ["epoch-5"],
+        "update_head": True,
+        "expect": {"head": COMMITTED_DIGEST, "epoch-5": None},
+    }
+    assert len(post.headers["idempotency-key"]) == 32
+    assert [(poll.method, poll.path) for poll in polls] == [
+        ("GET", f"/v1/hotload/volumes/{WRITABLE_ID}")
+    ] * 3
+
+
+def test_commit_answered_committed_returns_without_polling() -> None:
+    fake = FakeTransport([Reply(202, COMMITTED)])
+
+    assert sync_client(fake).commit(WRITABLE_ID) == VERSION
+    (request,) = fake.requests
+    assert request.body == {"tags": [], "update_head": False}
+
+
+def test_commit_raises_when_the_mount_reports_it_failed(
+    no_commit_pause: None,
+) -> None:
+    failed = write_block(
+        "failed", error='REF_MOVED: tag "epoch-5" moved since the mount seeded'
+    )
+    fake = FakeTransport([Reply(202, COMMITTING), with_write(failed)])
+
+    with pytest.raises(HotLoadCommitError, match="REF_MOVED") as raised:
+        sync_client(fake).commit(WRITABLE_ID, tags=["epoch-5"])
+
+    assert raised.value.attachment_id == WRITABLE_ID
+    assert raised.value.write.state is WriteState.FAILED
+
+
+def test_commit_raises_when_the_mount_holds_no_commit(no_commit_pause: None) -> None:
+    fake = FakeTransport([Reply(202, COMMITTING), with_write(write_block("open"))])
+
+    with pytest.raises(HotLoadCommitError, match="holds no commit"):
+        sync_client(fake).commit(WRITABLE_ID)
+    assert len(fake.requests) == 2
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """A monotonic clock that only the client's sleeps move forward."""
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", sleep)
+    return now
+
+
+def test_commit_stops_waiting_at_its_timeout_and_resumes_under_its_key(
+    clock: list[float],
+) -> None:
+    fake = FakeTransport([Reply(202, COMMITTING), with_write(COMMITTING)])
+
+    with pytest.raises(HotLoadCommitTimeoutError, match="idempotency_key") as raised:
+        sync_client(fake).commit(WRITABLE_ID, tags=["epoch-5"], timeout_sec=1.5)
+    # Polls at 0 s, 1 s and 2 s, then gives up past 1.5 s.
+    assert [request.method for request in fake.requests] == ["POST"] + ["GET"] * 3
+    key = fake.requests[0].headers["idempotency-key"]
+    assert raised.value.idempotency_key == key
+    assert raised.value.attachment_id == WRITABLE_ID
+    assert isinstance(raised.value, HotLoadTimeoutError)
+
+    # The daemon answers a repeated key with the commit that ran.
+    resumed = FakeTransport([Reply(202, COMMITTED)])
+    version = sync_client(resumed).commit(
+        WRITABLE_ID, tags=["epoch-5"], idempotency_key=raised.value.idempotency_key
+    )
+    assert version == VERSION
+    (replay,) = resumed.requests
+    assert replay.headers["idempotency-key"] == key
+    assert replay.body == fake.requests[0].body
+
+
+def test_commit_timeout_bounds_the_commit_request_and_its_retries(
+    clock: list[float],
+) -> None:
+    read_timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        read_timeout = request.extensions["timeout"]["read"]
+        read_timeouts.append(read_timeout)
+        clock[0] += read_timeout
+        raise httpx.ReadTimeout("slow fence")
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, request_timeout_sec=600)
+
+    with pytest.raises(HotLoadTimeoutError):
+        client.commit(WRITABLE_ID, timeout_sec=30)
+
+    assert read_timeouts == [30.0]
+
+
+def test_commit_wait_polls_through_reads_that_fail_for_a_while(
+    no_commit_pause: None,
+) -> None:
+    mount_unreachable = Reply(
+        503,
+        {
+            "code": "MOUNT_UNREACHABLE",
+            "message": "the mount is restarting",
+            "retryable": True,
+        },
+    )
+    fake = FakeTransport(
+        [
+            Reply(202, COMMITTING),
+            mount_unreachable,
+            Reply(error=httpx.ReadError("connection reset")),
+            with_write(COMMITTED),
+        ]
+    )
+
+    assert sync_client(fake, max_retries=0).commit(WRITABLE_ID) == VERSION
+    assert len(fake.requests) == 4
+
+
+def test_commit_wait_stops_on_a_read_refused_for_good(no_commit_pause: None) -> None:
+    fake = FakeTransport([Reply(202, COMMITTING), NOT_FOUND])
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        sync_client(fake).commit(WRITABLE_ID)
+
+    assert raised.value.code == "NOT_FOUND"
+    assert len(fake.requests) == 2
+
+
+def test_commit_is_retried_under_its_key_after_a_dropped_connection() -> None:
+    fake = FakeTransport(
+        [
+            Reply(error=httpx.RemoteProtocolError("server disconnected")),
+            Reply(202, COMMITTED),
+        ]
+    )
+
+    assert sync_client(fake).commit(WRITABLE_ID, tags=["epoch-5"]) == VERSION
+
+    first, second = fake.requests
+    assert first.headers["idempotency-key"] == second.headers["idempotency-key"]
+    assert first.body == second.body
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout("slow fence"),
+        httpx.RemoteProtocolError("server disconnected"),
+        httpx.ConnectError("refused"),
+    ],
+    ids=["read-timeout", "dropped", "never-sent"],
+)
+def test_a_cut_off_commit_reports_its_key(error: httpx.HTTPError) -> None:
+    fake = FakeTransport([Reply(error=error)])
+
+    with pytest.raises(HotLoadCommitTimeoutError, match="was cut off") as raised:
+        sync_client(fake, max_retries=0).commit(WRITABLE_ID, idempotency_key="k-1")
+
+    assert raised.value.idempotency_key == "k-1"
+    restored = pickle.loads(pickle.dumps(raised.value))
+    assert (restored.attachment_id, restored.idempotency_key) == (WRITABLE_ID, "k-1")
+    assert str(restored) == str(raised.value)
+
+
+@pytest.mark.parametrize("key", ["", " k", "k ", "k\n", "ключ", "k" * 257])
+def test_commit_keys_must_be_a_header_safe_ascii_string(key: str) -> None:
+    fake = FakeTransport([Reply(202, COMMITTED)])
+
+    with pytest.raises(ValueError, match="idempotency_key"):
+        sync_client(fake).commit(WRITABLE_ID, idempotency_key=key)
+    assert fake.requests == []
+
+
+def test_a_caller_key_is_sent_as_given() -> None:
+    fake = FakeTransport([Reply(202, COMMITTED)])
+
+    sync_client(fake).commit(WRITABLE_ID, idempotency_key="epoch-5 run 42")
+
+    assert fake.requests[0].headers["idempotency-key"] == "epoch-5 run 42"
+
+
+def test_commit_tags_must_be_a_sequence_of_names() -> None:
+    fake = FakeTransport([Reply(202, COMMITTED)])
+
+    with pytest.raises(TypeError, match="tags"):
+        sync_client(fake).commit(WRITABLE_ID, tags="epoch-5")
+    assert fake.requests == []
+
+
+CLAIM_HELD = Reply(
+    409,
+    {
+        "code": "CLAIM_HELD",
+        "message": 'upload claim "epoch-5" is held by another writer',
+        "retryable": True,
+        "retry_after_sec": 30,
+    },
+)
+
+
+def test_retries_pause_for_the_wait_the_daemon_asks_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", pauses.append)
+    fake = FakeTransport([CLAIM_HELD, Reply(202, WRITABLE_ATTACHMENT)])
+
+    sync_client(fake, retry_interval_sec=0.1).attach(
+        WRITABLE_SOURCE, target="ckpt", mode="writable", if_missing="empty"
+    )
+
+    assert pauses == [30.0]
+    first, second = fake.requests
+    assert first.headers["idempotency-key"] == second.headers["idempotency-key"]
+
+
+def test_retry_after_comes_from_the_header_when_the_body_has_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", pauses.append)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not pauses:
+            return httpx.Response(
+                503,
+                headers={"Retry-After": "5"},
+                json={
+                    "code": "MOUNT_UNREACHABLE",
+                    "message": "the mount is restarting",
+                    "retryable": True,
+                },
+            )
+        return httpx.Response(202, json=COMMITTED)
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, retry_interval_sec=0.1)
+
+    assert client.commit(WRITABLE_ID) == VERSION
+    assert pauses == [5.0]
+
+
+def test_the_daemons_wait_is_on_the_raised_error() -> None:
+    fake = FakeTransport([CLAIM_HELD])
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        sync_client(fake, max_retries=0).attach(
+            WRITABLE_SOURCE, target="ckpt", mode="writable", if_missing="empty"
+        )
+
+    assert raised.value.code == "CLAIM_HELD"
+    assert raised.value.retry_after_sec == 30.0
+
+    error = pickle.loads(pickle.dumps(raised.value))
+    assert error.retry_after_sec == 30.0
+
+
+@pytest.mark.parametrize("wait", [-1, "soon", True, [30]])
+def test_an_unusable_wait_in_the_body_keeps_the_error(wait: Any) -> None:
+    fake = FakeTransport([Reply(409, {**CLAIM_HELD.body, "retry_after_sec": wait})])
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        sync_client(fake, max_retries=0).attach(
+            WRITABLE_SOURCE, target="ckpt", mode="writable", if_missing="empty"
+        )
+
+    assert raised.value.code == "CLAIM_HELD"
+    assert raised.value.retry_after_sec is None
+
+
+@pytest.mark.parametrize("header", ["²", "-5", "Wed, 21 Oct 2026 07:28:00 GMT"])
+def test_an_unusable_retry_after_header_is_ignored(header: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            headers=[(b"Retry-After", header.encode("utf-8"))],
+            json=UNAVAILABLE.body,
+        )
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, max_retries=0)
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        client.list_attachments()
+
+    assert raised.value.retry_after_sec is None
+
+
+async def test_async_writable_attach_commit_and_detach(
+    no_commit_pause: None,
+) -> None:
+    fake = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            Reply(202, COMMITTING),
+            with_write(COMMITTED),
+            Reply(204),
+        ]
+    )
+
+    async with async_client(fake) as client:
+        attachment = await client.attach(
+            WRITABLE_SOURCE, target="ckpt", mode="writable", tag="epoch-5"
+        )
+        version = await client.commit(attachment.id, tags=["epoch-5"])
+        await client.detach(attachment.id)
+
+    assert version == VERSION
+    assert [request.method for request in fake.requests] == [
+        "POST",
+        "POST",
+        "GET",
+        "DELETE",
+    ]
+
+
+async def test_async_commit_raises_a_failed_commit(no_commit_pause: None) -> None:
+    fake = FakeTransport(
+        [Reply(202, COMMITTING), with_write(write_block("failed", error="discarded"))]
+    )
+
+    with pytest.raises(HotLoadCommitError, match="discarded"):
+        await async_client(fake).commit(WRITABLE_ID)
+
+
+async def test_async_cut_off_commit_reports_its_key() -> None:
+    fake = FakeTransport([Reply(error=httpx.ReadTimeout("slow fence"))])
+
+    with pytest.raises(HotLoadCommitTimeoutError) as raised:
+        await async_client(fake, max_retries=0).commit(WRITABLE_ID)
+
+    assert raised.value.idempotency_key == fake.requests[0].headers["idempotency-key"]
+
+
+def test_the_daemons_wait_is_capped_at_the_request_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", pauses.append)
+    busy_for_a_day = Reply(503, {**UNAVAILABLE.body, "retry_after_sec": 86400})
+    fake = FakeTransport([busy_for_a_day, Reply(204)])
+
+    sync_client(fake, request_timeout_sec=45).detach(ATTACHMENT_ID)
+
+    assert pauses == [45.0]
+
+
+def test_attach_does_not_wait_past_its_request_timeout(clock: list[float]) -> None:
+    held_for_a_day = Reply(409, {**CLAIM_HELD.body, "retry_after_sec": 86400})
+    fake = FakeTransport([held_for_a_day])
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        sync_client(fake, request_timeout_sec=45).attach(
+            WRITABLE_SOURCE, target="ckpt", mode="writable", if_missing="empty"
+        )
+
+    assert raised.value.code == "CLAIM_HELD"
+    assert raised.value.retry_after_sec == 86400
+    assert len(fake.requests) == 1 and clock[0] == 0.0
