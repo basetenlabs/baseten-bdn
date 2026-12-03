@@ -101,10 +101,6 @@ _COMMIT_INTERRUPTED_HINT = (
 # The daemon takes 1 to 256 ASCII bytes; a header value also refuses controls.
 _IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e][\x20-\x7e]{0,254}[\x21-\x7e]|[\x21-\x7e]")
 
-_Mode = Literal["read", "writable"]
-_IfMissing = Literal["empty"]
-_OnAbort = Literal["recover", "discard"]
-_Durability = Literal["fsync", "commit"]
 
 # The daemon answers a move to another version this way when its own wait ran
 # out with the version still coming up; the same request answers once it has.
@@ -213,13 +209,13 @@ class HotLoadClient:
         target: str,
         include: Sequence[str] = (),
         exclude: Sequence[str] = (),
-        mode: _Mode = "read",
+        mode: Literal["read", "writable"] = "read",
         tag: str | None = None,
-        if_missing: _IfMissing | None = None,
+        if_missing: Literal["empty"] | None = None,
         claim_key: str | None = None,
-        on_abort: _OnAbort | None = None,
+        on_abort: Literal["recover", "discard"] | None = None,
         recovery_ttl_sec: int | None = None,
-        durability: _Durability | None = None,
+        durability: Literal["fsync", "commit"] | None = None,
         write_buffer_bytes: int | None = None,
         privileged_xattrs: bool = False,
     ) -> VolumeAttachment:
@@ -544,13 +540,13 @@ class AsyncHotLoadClient:
         target: str,
         include: Sequence[str] = (),
         exclude: Sequence[str] = (),
-        mode: _Mode = "read",
+        mode: Literal["read", "writable"] = "read",
         tag: str | None = None,
-        if_missing: _IfMissing | None = None,
+        if_missing: Literal["empty"] | None = None,
         claim_key: str | None = None,
-        on_abort: _OnAbort | None = None,
+        on_abort: Literal["recover", "discard"] | None = None,
         recovery_ttl_sec: int | None = None,
-        durability: _Durability | None = None,
+        durability: Literal["fsync", "commit"] | None = None,
         write_buffer_bytes: int | None = None,
         privileged_xattrs: bool = False,
     ) -> VolumeAttachment:
@@ -774,13 +770,13 @@ def _attach_request(
     include: Sequence[str],
     exclude: Sequence[str],
     *,
-    mode: _Mode,
+    mode: Literal["read", "writable"],
     tag: str | None,
-    if_missing: _IfMissing | None,
+    if_missing: Literal["empty"] | None,
     claim_key: str | None,
-    on_abort: _OnAbort | None,
+    on_abort: Literal["recover", "discard"] | None,
     recovery_ttl_sec: int | None,
-    durability: _Durability | None,
+    durability: Literal["fsync", "commit"] | None,
     write_buffer_bytes: int | None,
     privileged_xattrs: bool,
 ) -> dict[str, Any]:
