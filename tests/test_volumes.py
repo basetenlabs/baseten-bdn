@@ -889,10 +889,23 @@ def test_a_refused_access_token_is_replaced_and_the_mint_retried_once() -> None:
 
 def test_a_mint_refused_twice_fails() -> None:
     services = FakeServices(build_volume({}), token_refusals=3)
+    volumes = VolumeClient(
+        base_url_override=f"https://{API_HOST}",
+        http_client_override=services.http_client(),
+        management_client_override=services.management_client(_ReplacingCredentials()),
+    )
+    with pytest.raises(VolumeAPIError) as raised:
+        volumes.fetch_manifest(REF)
+    assert (raised.value.service, raised.value.status_code) == ("Baseten API", 401)
+    assert len(services.token_requests()) == 2
+
+
+def test_a_mint_refused_for_an_api_key_is_not_retried() -> None:
+    services = FakeServices(build_volume({}), token_refusals=1)
     with pytest.raises(VolumeAPIError) as raised:
         services.client().fetch_manifest(REF)
     assert (raised.value.service, raised.value.status_code) == ("Baseten API", 401)
-    assert len(services.token_requests()) == 2
+    assert len(services.token_requests()) == 1
 
 
 def test_default_client_sends_the_given_credentials() -> None:

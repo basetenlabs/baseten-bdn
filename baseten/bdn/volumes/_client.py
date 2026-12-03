@@ -360,10 +360,14 @@ class VolumeClient:
             try:
                 token = self._with_retry("Baseten API", mint)
             except VolumeAPIError as error:
-                if error.status_code != 401:
+                if (
+                    error.status_code != 401
+                    or self._management_client.options.credentials is None
+                ):
                     raise
                 # Baseten refused the access token. Credentials replace a refused
-                # token on the next request, so one more mint can succeed.
+                # token on the next request, so one more mint can succeed. An API
+                # key would be refused again.
                 token = self._with_retry("Baseten API", mint)
             self._tokens[key] = token
             return token
