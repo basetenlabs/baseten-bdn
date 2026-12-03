@@ -23,15 +23,10 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, Self, TypeVar, runtime_checkable
+from typing import Self, TypeVar
 
 import httpx
-from baseten.client import (
-    AccessToken,
-    AccessTokenOptions,
-    Credentials,
-    ManagementClient,
-)
+from baseten.client import Credentials, ManagementClient
 from baseten.client.managementapi import (
     CreateVolumeTokenRequest,
     CreateVolumeTokenResponse,
@@ -82,8 +77,8 @@ _CONNECT_TIMEOUT_SEC = 10.0
 class VolumeClientOptions:
     """Options for :class:`VolumeClient`."""
 
-    api_key: str | Callable[[], str] | None = None
-    """Baseten API key, or a function that returns a current Baseten token."""
+    api_key: str | None = None
+    """Baseten API key."""
 
     base_url_override: str | None = None
     """Baseten API base URL; ``None`` means the public API."""
@@ -128,7 +123,7 @@ class VolumeClient:
     def __init__(
         self,
         *,
-        api_key: str | Callable[[], str] | None = None,
+        api_key: str | None = None,
         credentials: Credentials | None = None,
         base_url_override: str | None = None,
         bdn_endpoint_override: str | None = None,
@@ -142,11 +137,7 @@ class VolumeClient:
         """Create a volume client.
 
         Args:
-            api_key: Baseten API key, or a function that returns a current
-                Baseten token; used only to mint cannery tokens. A function is
-                called for every mint, so a pull can outlast one short-lived
-                token. If it also has an ``invalidate(token)`` method, that is
-                called with a token Baseten refused.
+            api_key: Baseten API key; used only to mint cannery tokens.
             credentials: Supplies short-lived Baseten tokens in place of
                 ``api_key``, such as baseten-python's
                 ``WorkloadIdentityCredentials``. A token is fetched for every
@@ -186,7 +177,11 @@ class VolumeClient:
         )
         self._owns_management_client = management_client_override is None
         self._management_client = (
-            _management_client(api_key, credentials, base_url_override)
+            ManagementClient(
+                api_key=api_key,
+                credentials=credentials,
+                base_url_override=base_url_override,
+            )
             if management_client_override is None
             else management_client_override
         )
@@ -599,50 +594,6 @@ class _Materializer:
 
     def _key(self, relative_key: str) -> str:
         return _object_key(self._org_id, self._namespace, relative_key)
-
-
-@runtime_checkable
-class _RefusableTokenFunction(Protocol):
-    def __call__(self) -> str: ...
-
-    def invalidate(self, token: str) -> None: ...
-
-
-class _TokenFunctionCredentials:
-    """Credentials that ask a token function for every request.
-
-    The function caches and refreshes its own tokens, so each token is reported
-    as expiring now and nothing here holds on to it. A function with an
-    ``invalidate(token)`` method is told about a token Baseten refused, so it
-    returns a new one.
-    """
-
-    def __init__(self, token: Callable[[], str]) -> None:
-        self._token = token
-
-    def access_token(self, options: AccessTokenOptions) -> AccessToken:
-        if options.refused_token is not None and isinstance(
-            self._token, _RefusableTokenFunction
-        ):
-            self._token.invalidate(options.refused_token)
-        return AccessToken(token=self._token(), expires_at=_now())
-
-
-def _management_client(
-    api_key: str | Callable[[], str] | None,
-    credentials: Credentials | None,
-    base_url_override: str | None,
-) -> ManagementClient:
-    if not isinstance(api_key, str | None):
-        if credentials is not None:
-            raise ValueError("api_key and credentials are mutually exclusive")
-        return ManagementClient(
-            credentials=_TokenFunctionCredentials(api_key),
-            base_url_override=base_url_override,
-        )
-    return ManagementClient(
-        api_key=api_key, credentials=credentials, base_url_override=base_url_override
-    )
 
 
 def _volume_or_point(ref: str | VolumeRef) -> VolumeRef:

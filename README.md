@@ -33,9 +33,8 @@ print(result.version_ref, result.file_count, result.bytes_written)
 ```
 
 Without an API key, pass `credentials`, such as baseten-python's
-`WorkloadIdentityCredentials`, or pass `api_key` a function that returns a
-current Baseten token. Either is asked for a token on every mint, so a pull can
-outlast one short-lived token.
+`WorkloadIdentityCredentials`. It is asked for a token on every mint, so a pull
+can outlast one short-lived token.
 
 ```python
 from baseten.client import WorkloadIdentityCredentials

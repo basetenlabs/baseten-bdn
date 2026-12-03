@@ -856,19 +856,6 @@ def test_credentials_mint_each_volume_token_with_a_new_baseten_token() -> None:
     ] == ["Bearer baseten-token-1", "Bearer baseten-token-2"]
 
 
-def test_token_function_is_asked_for_every_token() -> None:
-    tokens = iter(["baseten-token-1", "baseten-token-2"])
-    volumes = VolumeClient(api_key=lambda: next(tokens))
-    try:
-        credentials = volumes.management_client.options.credentials
-        assert isinstance(credentials, _client._TokenFunctionCredentials)
-        assert [
-            credentials.access_token(AccessTokenOptions()).token for _ in range(2)
-        ] == ["baseten-token-1", "baseten-token-2"]
-    finally:
-        volumes.close()
-
-
 class _ReplacingCredentials:
     """Keeps one Baseten token until it is refused, then returns a new one."""
 
@@ -908,30 +895,6 @@ def test_a_mint_refused_twice_fails() -> None:
     assert len(services.token_requests()) == 2
 
 
-class _InvalidatableTokenFunction:
-    def __init__(self) -> None:
-        self.invalidated: list[str] = []
-
-    def __call__(self) -> str:
-        return "baseten-token-1"
-
-    def invalidate(self, token: str) -> None:
-        self.invalidated.append(token)
-
-
-def test_token_function_is_told_about_a_refused_token() -> None:
-    function = _InvalidatableTokenFunction()
-    volumes = VolumeClient(api_key=function)
-    try:
-        credentials = volumes.management_client.options.credentials
-        assert isinstance(credentials, _client._TokenFunctionCredentials)
-        credentials.access_token(AccessTokenOptions())
-        credentials.access_token(AccessTokenOptions(refused_token="baseten-token-1"))
-        assert function.invalidated == ["baseten-token-1"]
-    finally:
-        volumes.close()
-
-
 def test_default_client_sends_the_given_credentials() -> None:
     credentials = _CountingCredentials()
     volumes = VolumeClient(credentials=credentials)
@@ -947,10 +910,6 @@ def test_default_client_sends_the_given_credentials() -> None:
     [
         ({}, "one of api_key or credentials"),
         ({"api_key": "k", "credentials": _CountingCredentials()}, "mutually exclusive"),
-        (
-            {"api_key": lambda: "k", "credentials": _CountingCredentials()},
-            "mutually exclusive",
-        ),
     ],
 )
 def test_client_takes_exactly_one_of_api_key_and_credentials(
