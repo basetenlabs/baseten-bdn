@@ -244,6 +244,7 @@ class FakeServices:
                 "scopes": ["PULL"],
                 "namespaces": [NAMESPACE],
                 "volumes": [VOLUME],
+                "hosting": "BASETEN_CLOUD",
                 "bdn_endpoint": self.bdn_endpoint,
             },
         )

@@ -633,7 +633,7 @@ def _management_client(
     credentials: Credentials | None,
     base_url_override: str | None,
 ) -> ManagementClient:
-    if callable(api_key):
+    if not isinstance(api_key, str | None):
         if credentials is not None:
             raise ValueError("api_key and credentials are mutually exclusive")
         return ManagementClient(

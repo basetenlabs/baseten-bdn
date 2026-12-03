@@ -861,7 +861,7 @@ def test_token_function_is_asked_for_every_token() -> None:
     volumes = VolumeClient(api_key=lambda: next(tokens))
     try:
         credentials = volumes.management_client.options.credentials
-        assert credentials is not None
+        assert isinstance(credentials, _client._TokenFunctionCredentials)
         assert [
             credentials.access_token(AccessTokenOptions()).token for _ in range(2)
         ] == ["baseten-token-1", "baseten-token-2"]
@@ -924,7 +924,7 @@ def test_token_function_is_told_about_a_refused_token() -> None:
     volumes = VolumeClient(api_key=function)
     try:
         credentials = volumes.management_client.options.credentials
-        assert credentials is not None
+        assert isinstance(credentials, _client._TokenFunctionCredentials)
         credentials.access_token(AccessTokenOptions())
         credentials.access_token(AccessTokenOptions(refused_token="baseten-token-1"))
         assert function.invalidated == ["baseten-token-1"]
