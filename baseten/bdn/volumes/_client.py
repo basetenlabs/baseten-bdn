@@ -341,17 +341,16 @@ class VolumeClient:
         self.close()
 
     def _token(self, ref: VolumeRef) -> CreateVolumeTokenResponse:
-        if ref.volume is None:
-            raise VolumeRefError(f"ref {ref} names no volume to mint a token for")
-        key = (ref.namespace, ref.volume)
+        key = _token_key(ref)
+        namespace, volume = key
         with self._tokens_lock:
             cached = self._tokens.get(key)
             if cached is not None and cached.expires_at - _now() > _EXPIRY_MARGIN:
                 return cached
             request = CreateVolumeTokenRequest(
                 scopes=["PULL"],
-                namespaces=[ref.namespace],
-                volumes=[ref.volume],
+                namespaces=[namespace],
+                volumes=[volume],
             )
 
             def mint() -> CreateVolumeTokenResponse:
@@ -380,9 +379,26 @@ class VolumeClient:
             )
         return endpoint.rstrip("/")
 
+    def _drop_token(self, ref: VolumeRef, token: CreateVolumeTokenResponse) -> None:
+        key = _token_key(ref)
+        with self._tokens_lock:
+            # Another thread may already have replaced it with a newer token.
+            if self._tokens.get(key) is token:
+                del self._tokens[key]
+
     def _resolve(self, ref: VolumeRef) -> ResolveResponse:
         token = self._token(ref)
+        try:
+            return self._post_resolve(ref, token)
+        except VolumeAPIError as error:
+            if error.status_code != 401:
+                raise
+        # Cannery refused the volume token and it was dropped, so this mints a new one.
+        return self._post_resolve(ref, self._token(ref))
 
+    def _post_resolve(
+        self, ref: VolumeRef, token: CreateVolumeTokenResponse
+    ) -> ResolveResponse:
         def post() -> httpx.Response:
             response = self._http_client.post(
                 f"{self._bdn_endpoint(token)}{_RESOLVE_PATH}",
@@ -403,6 +419,10 @@ class VolumeClient:
             # The last attempt's retryable status; report it through the
             # cannery envelope translation like any other rejection.
             raise VolumeAPIError("cannery", error.status_code, error.message) from None
+        if response.status_code == 401:
+            # Later resolves would otherwise present the refused token until it
+            # nears expiry.
+            self._drop_token(ref, token)
         _cannery.raise_for_cannery_error(response)
         return _cannery.parse_json(ResolveResponse, response, "resolve")
 
@@ -598,6 +618,12 @@ class _Materializer:
 
     def _key(self, relative_key: str) -> str:
         return _object_key(self._org_id, self._namespace, relative_key)
+
+
+def _token_key(ref: VolumeRef) -> tuple[str, str]:
+    if ref.volume is None:
+        raise VolumeRefError(f"ref {ref} names no volume to mint a token for")
+    return ref.namespace, ref.volume
 
 
 def _volume_or_point(ref: str | VolumeRef) -> VolumeRef:

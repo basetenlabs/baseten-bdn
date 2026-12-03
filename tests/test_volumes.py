@@ -1069,6 +1069,25 @@ def test_transient_resolve_errors_are_retried() -> None:
     assert len(services.resolve_requests()) == 3
 
 
+def test_a_volume_token_cannery_refuses_is_minted_again_once() -> None:
+    services = FakeServices(build_volume({}), resolve_failures=[401])
+    assert services.client().fetch_manifest(REF).version_ref == pinned(services)
+    assert len(services.token_requests()) == 2
+    assert len(services.resolve_requests()) == 2
+
+
+def test_a_volume_token_cannery_refuses_is_not_used_again() -> None:
+    services = FakeServices(build_volume({}), resolve_failures=[401, 401])
+    volumes = services.client()
+    with pytest.raises(VolumeAPIError) as raised:
+        volumes.fetch_manifest(REF)
+    assert (raised.value.service, raised.value.status_code) == ("cannery", 401)
+    assert len(services.token_requests()) == 2
+
+    volumes.fetch_manifest(REF)
+    assert len(services.token_requests()) == 3
+
+
 def test_cannery_errors_carry_the_reason() -> None:
     services = FakeServices(
         build_volume({}),
