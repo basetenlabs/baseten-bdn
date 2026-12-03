@@ -108,6 +108,8 @@ If the call runs out of time or its request is cut off, `commit` raises
 Call `commit` again with the same arguments and the error's `idempotency_key`.
 The daemon answers that key with the commit that ran or is running, and starts
 it only if it never saw it. A call without the key would start another commit.
+Resume before the next commit on the same attachment: the mount reports only
+its latest commit, so a later one hides the version of the one before.
 
 ```python
 try:

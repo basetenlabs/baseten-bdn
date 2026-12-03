@@ -518,7 +518,14 @@ def test_attach_on_a_held_target_returns_the_moved_attachment() -> None:
     assert fake.requests[1].body == {"source": f"{SOURCE}:v2", "target": "probe"}
 
 
-def test_attach_waits_out_a_move_in_flight_beyond_max_retries() -> None:
+@pytest.fixture
+def no_in_flight_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("baseten.bdn.hotload._client._IN_FLIGHT_POLL_INTERVAL_SEC", 0)
+
+
+def test_attach_waits_out_a_move_in_flight_beyond_max_retries(
+    no_in_flight_pause: None,
+) -> None:
     fake = FakeTransport([SWAP_IN_FLIGHT] * 5 + [Reply(202, MOVED_ATTACHMENT)])
 
     moved = sync_client(fake, max_retries=0).attach(f"{SOURCE}:v2", target="probe")
@@ -532,7 +539,7 @@ def test_attach_stops_waiting_for_a_move_at_the_request_timeout(
     clock: list[float],
 ) -> None:
     fake = FakeTransport([SWAP_IN_FLIGHT])
-    client = sync_client(fake, request_timeout_sec=2.5, retry_interval_sec=1)
+    client = sync_client(fake, request_timeout_sec=2.5)
 
     with pytest.raises(HotLoadAPIError) as raised:
         client.attach(SOURCE, target="probe")
@@ -542,8 +549,30 @@ def test_attach_stops_waiting_for_a_move_at_the_request_timeout(
     assert clock[0] == 2.0
 
 
+def test_attach_cut_off_while_a_move_is_in_flight_reports_the_move(
+    no_in_flight_pause: None,
+) -> None:
+    answers = iter([httpx.Response(409, json=SWAP_IN_FLIGHT.body)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        for answer in answers:
+            return answer
+        raise httpx.ReadTimeout("the move outlasted the call")
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client)
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        client.attach(SOURCE, target="probe")
+
+    assert raised.value.code == "SWAP_IN_FLIGHT"
+    assert isinstance(raised.value.__cause__, httpx.ReadTimeout)
+
+
 def test_attach_bounds_the_whole_call_by_the_request_timeout(
-    clock: list[float],
+    no_in_flight_pause: None, clock: list[float]
 ) -> None:
     read_timeouts: list[float] = []
 
@@ -575,7 +604,9 @@ def test_attach_does_not_retry_a_target_held_otherwise() -> None:
     assert len(fake.requests) == 1
 
 
-async def test_async_attach_waits_out_a_move_in_flight() -> None:
+async def test_async_attach_waits_out_a_move_in_flight(
+    no_in_flight_pause: None,
+) -> None:
     fake = FakeTransport([SWAP_IN_FLIGHT] * 4 + [Reply(202, MOVED_ATTACHMENT)])
 
     moved = await async_client(fake, max_retries=0).attach(
@@ -786,7 +817,38 @@ def test_commit_raises_when_the_mount_reports_it_failed(
         sync_client(fake).commit(WRITABLE_ID, tags=["epoch-5"])
 
     assert raised.value.attachment_id == WRITABLE_ID
+    assert raised.value.write is not None
     assert raised.value.write.state is WriteState.FAILED
+
+
+def test_commit_stops_waiting_when_the_attachment_fails(no_commit_pause: None) -> None:
+    mount_gone = Reply(200, {**WRITABLE_ATTACHMENT, "state": "FAILED"})
+    fake = FakeTransport([Reply(202, COMMITTING), with_write(None), mount_gone])
+
+    with pytest.raises(HotLoadCommitError, match="FAILED") as raised:
+        sync_client(fake).commit(WRITABLE_ID, tags=["epoch-5"])
+
+    assert raised.value.write is None
+    assert raised.value.idempotency_key == fake.requests[0].headers["idempotency-key"]
+    assert len(fake.requests) == 3
+    assert pickle.loads(pickle.dumps(raised.value)).idempotency_key is not None
+
+
+def test_commit_refuses_a_version_that_lacks_its_tags() -> None:
+    later = write_block(
+        "committed",
+        committed={"digest": COMMITTED_DIGEST, "sequence": "8", "tags": ["epoch-6"]},
+    )
+    fake = FakeTransport([Reply(202, later)])
+
+    with pytest.raises(HotLoadCommitError, match="later commit") as raised:
+        sync_client(fake).commit(
+            WRITABLE_ID, tags=["epoch-5"], idempotency_key="epoch-5-commit"
+        )
+
+    assert raised.value.write is not None
+    assert raised.value.write.committed is not None
+    assert raised.value.write.committed.tags == ("epoch-6",)
 
 
 def test_commit_raises_when_the_mount_holds_no_commit(no_commit_pause: None) -> None:
@@ -1112,6 +1174,19 @@ def test_the_daemons_wait_is_capped_at_the_request_timeout(
     sync_client(fake, request_timeout_sec=45).detach(ATTACHMENT_ID)
 
     assert pauses == [45.0]
+
+
+def test_a_read_waits_no_longer_than_its_own_short_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", pauses.append)
+    busy_for_a_day = Reply(503, {**UNAVAILABLE.body, "retry_after_sec": 86400})
+    fake = FakeTransport([busy_for_a_day, Reply(200, {"volumes": []})])
+
+    assert sync_client(fake).list_attachments() == []
+
+    assert pauses == [10.0]
 
 
 def test_attach_does_not_wait_past_its_request_timeout(clock: list[float]) -> None:

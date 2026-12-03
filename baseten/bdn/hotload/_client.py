@@ -105,6 +105,9 @@ _IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e][\x20-\x7e]{0,254}[\x21-\x7e]|[\x21-\
 # The daemon answers a move to another version this way when its own wait ran
 # out with the version still coming up; the same request answers once it has.
 _IN_FLIGHT_CODE = "SWAP_IN_FLIGHT"
+# While the move runs the daemon gives that answer at once, and each ask
+# makes it query the mount, so the client asks no faster than this.
+_IN_FLIGHT_POLL_INTERVAL_SEC = 1.0
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
@@ -335,6 +338,12 @@ class HotLoadClient:
         error's ``idempotency_key`` to wait for it; the daemon answers the
         commit that ran or is running, and starts it only if it never saw it.
 
+        The mount reports only its latest commit, and that report names no
+        commit. Resume before starting another commit on the attachment. A
+        resumed call that finds a version without one of its *tags* raises
+        rather than return the later commit's version, but with no tags, or
+        with the same tags on both, it cannot tell them apart.
+
         Args:
             attachment_id: A writable attachment's id.
             tags: Tags to set on the version. ``head`` is not a tag; use
@@ -354,7 +363,9 @@ class HotLoadClient:
                 from a :class:`HotLoadCommitTimeoutError` to resume.
 
         Raises:
-            HotLoadCommitError: The mount reported the commit ``FAILED``.
+            HotLoadCommitError: The mount reported the commit ``FAILED``, the
+                attachment itself turned ``FAILED`` during the wait, or the
+                mount reports a later commit's version.
             HotLoadCommitTimeoutError: The call ran out of time or its request
                 was cut off. The commit may continue on the node.
             HotLoadAPIError: The daemon refused the commit, e.g.
@@ -373,10 +384,10 @@ class HotLoadClient:
             )
         except (HotLoadTimeoutError, HotLoadConnectionError) as error:
             raise _commit_cut_off(attachment_id, key, error) from error
-        version = _commit_outcome(attachment_id, _parse(WriteStatus, body))
+        version = _commit_outcome(attachment_id, _parse(WriteStatus, body), tags)
         if version is not None:
             return version
-        return self._await_commit(attachment_id, key, deadline)
+        return self._await_commit(attachment_id, key, tags, deadline)
 
     def list_attachments(self) -> list[VolumeAttachment]:
         """List this pod's attachments, including ``FAILED`` ones."""
@@ -423,7 +434,7 @@ class HotLoadClient:
         self.close()
 
     def _await_commit(
-        self, attachment_id: str, key: str, deadline: float
+        self, attachment_id: str, key: str, tags: Sequence[str], deadline: float
     ) -> CommittedVersion:
         while True:
             write: WriteStatus | None = None
@@ -435,10 +446,10 @@ class HotLoadClient:
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
                     deadline=deadline,
                 )
-                write = _parse(VolumeAttachment, body).write
+                write = _polled_write(_parse(VolumeAttachment, body), key)
             except HotLoadError as error:
                 failure = _poll_failure(error)
-            version = _commit_outcome(attachment_id, write)
+            version = _commit_outcome(attachment_id, write, tags)
             if version is not None:
                 return version
             _check_commit_deadline(attachment_id, key, deadline, failure)
@@ -458,6 +469,7 @@ class HotLoadClient:
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
         attempt = 0
+        in_flight: HotLoadAPIError | None = None
         while True:
             attempt += 1
             pause = self._options.retry_interval_sec
@@ -473,15 +485,17 @@ class HotLoadClient:
                     or not _retry_http_error(error, method, idempotent)
                     or _out_of_time(deadline, pause)
                 ):
-                    raise _http_failure(
-                        error, method, self._options.socket_path, idempotent
+                    raise _request_failure(
+                        error, method, self._options.socket_path, idempotent, in_flight
                     ) from error
             except HotLoadAPIError as error:
-                pause = _retry_pause(self._options, error)
+                waiting = _waits_out(error, deadline)
+                pause = _retry_pause(self._options, error, timeout_sec, waiting)
                 if not error.retryable or _out_of_time(deadline, pause):
                     raise
-                if _waits_out(error, deadline):
+                if waiting:
                     attempt -= 1
+                    in_flight = error
                 elif attempt == attempts:
                     raise
             time.sleep(pause)
@@ -599,10 +613,10 @@ class AsyncHotLoadClient:
             )
         except (HotLoadTimeoutError, HotLoadConnectionError) as error:
             raise _commit_cut_off(attachment_id, key, error) from error
-        version = _commit_outcome(attachment_id, _parse(WriteStatus, body))
+        version = _commit_outcome(attachment_id, _parse(WriteStatus, body), tags)
         if version is not None:
             return version
-        return await self._await_commit(attachment_id, key, deadline)
+        return await self._await_commit(attachment_id, key, tags, deadline)
 
     async def list_attachments(self) -> list[VolumeAttachment]:
         """List this pod's attachments, including ``FAILED`` ones."""
@@ -644,7 +658,7 @@ class AsyncHotLoadClient:
         await self.close()
 
     async def _await_commit(
-        self, attachment_id: str, key: str, deadline: float
+        self, attachment_id: str, key: str, tags: Sequence[str], deadline: float
     ) -> CommittedVersion:
         while True:
             write: WriteStatus | None = None
@@ -656,10 +670,10 @@ class AsyncHotLoadClient:
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
                     deadline=deadline,
                 )
-                write = _parse(VolumeAttachment, body).write
+                write = _polled_write(_parse(VolumeAttachment, body), key)
             except HotLoadError as error:
                 failure = _poll_failure(error)
-            version = _commit_outcome(attachment_id, write)
+            version = _commit_outcome(attachment_id, write, tags)
             if version is not None:
                 return version
             _check_commit_deadline(attachment_id, key, deadline, failure)
@@ -679,6 +693,7 @@ class AsyncHotLoadClient:
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
         attempt = 0
+        in_flight: HotLoadAPIError | None = None
         while True:
             attempt += 1
             pause = self._options.retry_interval_sec
@@ -694,15 +709,17 @@ class AsyncHotLoadClient:
                     or not _retry_http_error(error, method, idempotent)
                     or _out_of_time(deadline, pause)
                 ):
-                    raise _http_failure(
-                        error, method, self._options.socket_path, idempotent
+                    raise _request_failure(
+                        error, method, self._options.socket_path, idempotent, in_flight
                     ) from error
             except HotLoadAPIError as error:
-                pause = _retry_pause(self._options, error)
+                waiting = _waits_out(error, deadline)
+                pause = _retry_pause(self._options, error, timeout_sec, waiting)
                 if not error.retryable or _out_of_time(deadline, pause):
                     raise
-                if _waits_out(error, deadline):
+                if waiting:
                     attempt -= 1
+                    in_flight = error
                 elif attempt == attempts:
                     raise
             await asyncio.sleep(pause)
@@ -845,8 +862,29 @@ def _deadline(options: HotLoadClientOptions, timeout_sec: float | None) -> float
     return time.monotonic() + bound
 
 
+def _polled_write(attachment: VolumeAttachment, key: str) -> WriteStatus | None:
+    """The mount's write status from one read during a commit wait.
+
+    The daemon leaves ``write`` out while the mount does not answer. Once it
+    also reports the attachment ``FAILED`` the mount is gone, and waiting out
+    the timeout would tell the caller nothing more.
+    """
+    if attachment.write is None and attachment.state is AttachmentState.FAILED:
+        raise HotLoadCommitError(
+            attachment.id,
+            None,
+            reason=(
+                "the attachment is FAILED and its mount does not answer. If the"
+                " daemon brings the attachment back, call commit again with the"
+                " same arguments and this error's idempotency_key"
+            ),
+            idempotency_key=key,
+        )
+    return attachment.write
+
+
 def _commit_outcome(
-    attachment_id: str, write: WriteStatus | None
+    attachment_id: str, write: WriteStatus | None, tags: Sequence[str]
 ) -> CommittedVersion | None:
     """The version a settled commit published, or ``None`` while it runs.
 
@@ -859,6 +897,18 @@ def _commit_outcome(
         if write.committed is None:
             raise HotLoadProtocolError(
                 f"Hot Load attachment {attachment_id} reports committed without a version"
+            )
+        # The status describes the mount's latest commit and names no key. A
+        # version without a tag this call asked for is a later commit's.
+        if not set(tags) <= set(write.committed.tags):
+            raise HotLoadCommitError(
+                attachment_id,
+                write,
+                reason=(
+                    "the mount reports a later commit, "
+                    f"{write.committed.digest} with tags {list(write.committed.tags)},"
+                    " so this commit's own version is not available"
+                ),
             )
         return write.committed
     raise HotLoadCommitError(attachment_id, write)
@@ -926,17 +976,41 @@ def _retry_http_error(error: httpx.HTTPError, method: str, idempotent: bool) -> 
     return _never_sent(error) or method == "GET" or idempotent
 
 
-def _retry_pause(options: HotLoadClientOptions, error: HotLoadAPIError) -> float:
+def _retry_pause(
+    options: HotLoadClientOptions,
+    error: HotLoadAPIError,
+    timeout_sec: float | None,
+    waiting: bool,
+) -> float:
     # The daemon's wait, capped so a long or mistaken hint cannot stall a
-    # call for longer than one request may take.
+    # call for longer than one of its own attempts may take.
     wait = max(options.retry_interval_sec, error.retry_after_sec or 0.0)
-    return min(wait, options.request_timeout_sec)
+    if waiting:
+        wait = max(wait, _IN_FLIGHT_POLL_INTERVAL_SEC)
+    return min(
+        wait, options.request_timeout_sec if timeout_sec is None else timeout_sec
+    )
 
 
 def _waits_out(error: HotLoadAPIError, deadline: float | None) -> bool:
     # A move still coming up is waited out to the call's deadline and does not
     # spend a retry. Without a deadline nothing would end that wait.
-    return deadline is not None and error.code == _IN_FLIGHT_CODE
+    return deadline is not None and error.retryable and error.code == _IN_FLIGHT_CODE
+
+
+def _request_failure(
+    error: httpx.HTTPError,
+    method: str,
+    socket_path: Path,
+    idempotent: bool,
+    in_flight: HotLoadAPIError | None,
+) -> HotLoadError:
+    failure = _http_failure(error, method, socket_path, idempotent)
+    # An attempt that ran out of time while waiting out a move says less than
+    # the daemon's last answer did: the move was still coming up.
+    if in_flight is not None and isinstance(failure, HotLoadTimeoutError):
+        return in_flight
+    return failure
 
 
 def _http_failure(

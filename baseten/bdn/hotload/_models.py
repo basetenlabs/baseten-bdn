@@ -254,14 +254,34 @@ class HotLoadCommitError(HotLoadError):
     daemon gives the reason as text, so a ref that moved since the mount was
     seeded shows as ``REF_MOVED`` inside the message. The mount keeps its
     writes after a failed commit, and a later commit can publish them.
+
+    Two cases carry a ``reason`` of the client's own. The attachment turned
+    ``FAILED`` during the wait, with no ``write`` block to report; the error
+    then carries the commit's ``idempotency_key`` for a later call. Or the
+    mount reports a version without a tag this commit asked for, which is a
+    later commit's: the status names no commit, so this one's version is not
+    available from it.
     """
 
-    def __init__(self, attachment_id: str, write: WriteStatus) -> None:
-        super().__init__(attachment_id, write)
+    def __init__(
+        self,
+        attachment_id: str,
+        write: WriteStatus | None,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> None:
+        super().__init__(attachment_id, write, reason, idempotency_key)
         self.attachment_id = attachment_id
         self.write = write
+        self.reason = reason
+        self.idempotency_key = idempotency_key
 
     def __str__(self) -> str:
+        if self.reason is not None or self.write is None:
+            return (
+                f"Hot Load commit of {self.attachment_id} gave no version: "
+                f"{self.reason or 'no reason given'}"
+            )
         if self.write.state is WriteState.OPEN:
             return f"Hot Load attachment {self.attachment_id} holds no commit"
         return (
