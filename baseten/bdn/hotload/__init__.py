@@ -23,6 +23,7 @@ from baseten.bdn.hotload._models import (
     HotLoadProtocolError,
     HotLoadTimeoutError,
     VolumeAttachment,
+    WriteError,
     WriteState,
     WriteStatus,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "HotLoadProtocolError",
     "HotLoadTimeoutError",
     "VolumeAttachment",
+    "WriteError",
     "WriteState",
     "WriteStatus",
 ]

@@ -57,6 +57,31 @@ class CommittedVersion(BaseModel):
     """The tags the commit set."""
 
 
+class WriteError(BaseModel):
+    """Why a commit failed.
+
+    A daemon that reports a code sends ``{"code", "message", "retryable"}``.
+    An older one sends the reason as text alone, which parses to a
+    ``WriteError`` with only ``message`` set.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    code: str | None = None
+    """What failed, such as ``REF_MOVED``. ``None`` from a daemon that gives
+    only text; the reason is then inside ``message``."""
+
+    message: str
+    """The reason as the daemon words it."""
+
+    retryable: bool | None = None
+    """Whether the same commit again can publish. ``None`` when the daemon
+    did not say."""
+
+    def __str__(self) -> str:
+        return self.message if self.code is None else f"{self.code}: {self.message}"
+
+
 class WriteStatus(BaseModel):
     """A writable attachment's write status, read from its mount.
 
@@ -93,8 +118,13 @@ class WriteStatus(BaseModel):
     committed: CommittedVersion | None = None
     """The last version a commit published, once one has."""
 
-    error: str | None = None
+    error: WriteError | None = None
     """Why the commit failed, when ``state`` is ``FAILED``."""
+
+    @field_validator("error", mode="before")
+    @classmethod
+    def _error_from_text(cls, value: object) -> object:
+        return {"message": value} if isinstance(value, str) else value
 
 
 class VolumeAttachment(BaseModel):
@@ -250,10 +280,12 @@ class HotLoadCommitError(HotLoadError):
     """A commit of a writable attachment published no version.
 
     Raised when the mount reports the commit ``FAILED``, with the reason in
-    ``write.error``, or reports ``OPEN``, which means it holds no commit. The
-    daemon gives the reason as text, so a ref that moved since the mount was
-    seeded shows as ``REF_MOVED`` inside the message. The mount keeps its
-    writes after a failed commit, and a later commit can publish them.
+    ``write.error``, or reports ``OPEN``, which means it holds no commit.
+    ``code`` names the failure, such as ``REF_MOVED`` for a ref that moved
+    since the mount was seeded. A daemon that gives the reason as text alone
+    leaves ``code`` ``None``, and the name is then inside the message. The
+    mount keeps its writes after a failed commit, and a later commit can
+    publish them.
 
     Two cases carry a ``reason`` of the client's own. The attachment turned
     ``FAILED`` during the wait, with no ``write`` block to report; the error
@@ -275,6 +307,18 @@ class HotLoadCommitError(HotLoadError):
         self.write = write
         self.reason = reason
         self.idempotency_key = idempotency_key
+
+    @property
+    def code(self) -> str | None:
+        """The daemon's code for a failed commit, when it reported one."""
+        error = None if self.write is None else self.write.error
+        return None if error is None else error.code
+
+    @property
+    def retryable(self) -> bool | None:
+        """Whether the same commit again can publish, when the daemon said."""
+        error = None if self.write is None else self.write.error
+        return None if error is None else error.retryable
 
     def __str__(self) -> str:
         if self.reason is not None or self.write is None:

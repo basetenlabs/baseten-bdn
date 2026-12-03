@@ -124,7 +124,9 @@ except HotLoadCommitTimeoutError as error:
 names (head in the example). Every other tag the commit sets, and head when
 the source names a tag, needs an entry: the `b3:` digest it is expected at, or
 `None` when it must not exist yet. A ref that moved in the meantime fails the
-commit with `REF_MOVED`.
+commit with `REF_MOVED`, which `HotLoadCommitError.code` reports. A daemon
+that gives the reason as text alone leaves `code` as `None`, and the name is
+then inside the message.
 
 `if_missing="empty"` mounts an empty tree when the source tag or head does not
 exist yet. The pod that does this holds an upload claim on the tag, so a

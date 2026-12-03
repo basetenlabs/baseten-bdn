@@ -819,6 +819,40 @@ def test_commit_raises_when_the_mount_reports_it_failed(
     assert raised.value.attachment_id == WRITABLE_ID
     assert raised.value.write is not None
     assert raised.value.write.state is WriteState.FAILED
+    assert (raised.value.code, raised.value.retryable) == (None, None)
+
+
+def test_commit_error_carries_the_code_a_newer_daemon_reports(
+    no_commit_pause: None,
+) -> None:
+    failed = write_block(
+        "failed",
+        error={
+            "code": "REF_MOVED",
+            "message": 'tag "epoch-5" moved since the mount seeded',
+            "retryable": False,
+        },
+    )
+    fake = FakeTransport([Reply(202, COMMITTING), with_write(failed)])
+
+    with pytest.raises(HotLoadCommitError, match="REF_MOVED: tag") as raised:
+        sync_client(fake).commit(WRITABLE_ID, tags=["epoch-5"])
+
+    assert (raised.value.code, raised.value.retryable) == ("REF_MOVED", False)
+    assert pickle.loads(pickle.dumps(raised.value)).code == "REF_MOVED"
+
+
+def test_write_error_keeps_a_code_this_client_does_not_know() -> None:
+    failed = write_block(
+        "failed",
+        error={"code": "SOMETHING_NEW", "message": "new", "retryable": True, "x": 1},
+    )
+    fake = FakeTransport([with_write(failed)])
+
+    write = sync_client(fake).get_attachment(WRITABLE_ID).write
+
+    assert write is not None and write.error is not None
+    assert (write.error.code, write.error.retryable) == ("SOMETHING_NEW", True)
 
 
 def test_commit_stops_waiting_when_the_attachment_fails(no_commit_pause: None) -> None:
