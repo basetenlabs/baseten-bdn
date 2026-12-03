@@ -190,6 +190,14 @@ def s3_error(code: str) -> str:
     return f"<?xml version='1.0'?><Error><Code>{code}</Code><Message>{code}</Message></Error>"
 
 
+def _refused_access_token() -> httpx.Response:
+    return httpx.Response(
+        401,
+        headers={"WWW-Authenticate": 'Bearer realm="baseten", error="invalid_token"'},
+        json={"code": "UNAUTHENTICATED", "message": "token refused"},
+    )
+
+
 @dataclass
 class FakeServices:
     """Token endpoint, cannery resolve, and S3, all behind one MockTransport."""
@@ -204,6 +212,10 @@ class FakeServices:
     token_failures: list[int] = field(default_factory=list)
     token_refusals: int = 0
     """Mints to refuse as Baseten refuses an access token, before answering normally."""
+    mints_per_access_token: int | None = None
+    """Mints each Baseten access token is good for before it is refused, as Baseten
+    refuses a WIF token that is close to expiry."""
+    mints_by_access_token: dict[str, int] = field(default_factory=dict)
     bdn_endpoint: str | None = f"https://{BDN_HOST}"
     s3_failures: dict[str, list[tuple[int, str]]] = field(default_factory=dict)
     """Per-key (status, body) answers to give before serving the object."""
@@ -224,13 +236,13 @@ class FakeServices:
     def _token(self, request: httpx.Request) -> httpx.Response:
         if self.token_refusals:
             self.token_refusals -= 1
-            return httpx.Response(
-                401,
-                headers={
-                    "WWW-Authenticate": 'Bearer realm="baseten", error="invalid_token"'
-                },
-                json={"code": "UNAUTHENTICATED", "message": "token refused"},
-            )
+            return _refused_access_token()
+        if self.mints_per_access_token is not None:
+            access_token = request.headers["authorization"]
+            mints = self.mints_by_access_token.get(access_token, 0) + 1
+            self.mints_by_access_token[access_token] = mints
+            if mints > self.mints_per_access_token:
+                return _refused_access_token()
         if self.token_failures:
             return httpx.Response(self.token_failures.pop(0), text="upstream hiccup")
         if self.token_error is not None:

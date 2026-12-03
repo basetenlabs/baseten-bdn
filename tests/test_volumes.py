@@ -908,6 +908,29 @@ def test_a_mint_refused_for_an_api_key_is_not_retried() -> None:
     assert len(services.token_requests()) == 1
 
 
+@posix_only
+def test_a_pull_outlives_each_baseten_access_token(tmp_path: Path) -> None:
+    # Origin credentials and volume tokens are near expiry, so every object read
+    # resolves and mints again, and each access token is refused after one mint.
+    services = FakeServices(
+        build_volume(sample_tree()),
+        token_expires_in=dt.timedelta(minutes=4),
+        credentials_expire_in=dt.timedelta(minutes=1),
+        mints_per_access_token=1,
+    )
+    volumes = VolumeClient(
+        base_url_override=f"https://{API_HOST}",
+        http_client_override=services.http_client(),
+        management_client_override=services.management_client(_ReplacingCredentials()),
+        max_concurrency=1,
+    )
+
+    volumes.pull(REF, tmp_path / "out")
+
+    assert_sample_tree(tmp_path / "out")
+    assert len(services.mints_by_access_token) > 2
+
+
 def test_default_client_sends_the_given_credentials() -> None:
     credentials = _CountingCredentials()
     volumes = VolumeClient(credentials=credentials)
