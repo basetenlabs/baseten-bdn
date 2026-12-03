@@ -73,6 +73,83 @@ refused with `TARGET_IN_USE`.
 to the pod and stay mounted after the client is closed; call `detach` to free a
 target name for another volume.
 
+### Writable mounts
+
+With `mode="writable"`, an attach seeds a writable mount from the source, and
+`commit` publishes what the pod wrote there as a new version of the volume. The
+pod needs the `write` grant on the namespace as well as `read` on the source.
+
+```python
+with HotLoadClient() as hotload:
+    ckpt = hotload.attach(
+        "bdn:checkpoints/run-42",  # the volume's head
+        target="ckpt",
+        mode="writable",
+        tag="epoch-5",
+        if_missing="empty",
+    )
+    save_checkpoint(ckpt.path)  # ordinary file writes under /bdn/mounts/ckpt
+    version = hotload.commit(
+        ckpt.id,
+        tags=["epoch-5"],
+        update_head=True,
+        expect={"epoch-5": None},
+    )
+    hotload.detach(ckpt.id)
+```
+
+`commit` returns once the version is published, with its `digest`, `sequence`
+and `tags`. The mount keeps serving reads and writes during a commit, and a
+later commit publishes what was written since. A commit the mount refuses
+raises `HotLoadCommitError`.
+
+If the call runs out of time or its request is cut off, `commit` raises
+`HotLoadCommitTimeoutError`, and the commit may still be running on the node.
+Call `commit` again with the same arguments and the error's `idempotency_key`.
+The daemon answers that key with the commit that ran or is running, and starts
+it only if it never saw it. A call without the key would start another commit.
+Resume before the next commit on the same attachment: the mount reports only
+its latest commit, so a later one hides the version of the one before.
+
+```python
+try:
+    version = hotload.commit(ckpt.id, tags=["epoch-5"], timeout_sec=300)
+except HotLoadCommitTimeoutError as error:
+    version = hotload.commit(
+        ckpt.id, tags=["epoch-5"], idempotency_key=error.idempotency_key
+    )
+```
+
+`expect` guards the refs a commit moves. The mount guards the ref its source
+names (head in the example). Every other tag the commit sets, and head when
+the source names a tag, needs an entry: the `b3:` digest it is expected at, or
+`None` when it must not exist yet. A ref that moved in the meantime fails the
+commit with `REF_MOVED`, which `HotLoadCommitError.code` reports. A daemon
+that gives the reason as text alone leaves `code` as `None`, and the name is
+then inside the message.
+
+`if_missing="empty"` mounts an empty tree when the source tag or head does not
+exist yet. The pod that does this holds an upload claim on the tag, so a
+second pod attaching the same missing tag gets `CLAIM_HELD`. The client waits
+the time the daemon asks for before it retries, for as long as the wait fits
+in the request timeout, which bounds the whole attach. A startup cache can
+therefore make the same call on every boot.
+
+`detach` discards writes that were not committed. If the pod goes away first,
+`on_abort="recover"` (the default) commits them as a recovery version under
+`<tag>-recovery-<uid8>`, and `on_abort="discard"` drops them. `durability="commit"`
+makes `fsync` on the mount return at once, so that only a commit is durable.
+`get_attachment(id).write` reports the mount's write and upload progress.
+
+Read and writable attachments differ in these ways:
+
+- A read attach takes `include` and `exclude`. A writable attach takes neither,
+  since a commit publishes the whole tree.
+- A read attachment's `pinned_source` is always set. A writable attachment
+  seeded empty has none.
+- Read attachments of one version share a mount on the node. Each writable
+  attachment has a mount of its own.
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/).

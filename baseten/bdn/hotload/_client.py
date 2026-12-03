@@ -1,26 +1,34 @@
 """Clients for the pod-local BDN Hot Load API.
 
-Hot Load gives an opted-in model pod a read-only front door at ``/bdn``: the
-Unix socket ``/bdn/hotload.sock`` and the directory ``/bdn/mounts``. An attach
-names a BDN volume ref and a target directory name; the node resolves the ref
-to an immutable version, binds that view at ``/bdn/mounts/<target>``, and only
-then answers, so a successful attach is readable as soon as it returns.
+Hot Load gives an opted-in model pod a front door at ``/bdn``: the Unix socket
+``/bdn/hotload.sock`` and the directory ``/bdn/mounts``. An attach names a BDN
+volume ref and a target directory name; the node resolves the ref to an
+immutable version, binds it at ``/bdn/mounts/<target>``, and only then
+answers, so a successful attach is usable as soon as it returns. A read
+attach is a read-only view. A writable attach seeds a writable mount from the
+version, and a commit publishes what the pod wrote as a new version.
 
 Wire contract (HTTP+JSON over the socket):
 
 * ``POST /v1/hotload/volumes`` with ``{"source", "target", "include"?,
-  "exclude"?}`` and a required ``Idempotency-Key`` header answers ``202`` with
-  the attachment. The same key with the same body replays the stored
+  "exclude"?}``, or ``{"mode": "writable", "source", "target", ...}`` with
+  the write fields, and a required ``Idempotency-Key`` header answers ``202``
+  with the attachment. The same key with the same body replays the stored
   attachment; the same key with a different body is ``409``.
 * A ``POST`` on a target the pod already holds, with another ref of the same
   volume and the same filters, moves that attachment to the version the ref
   names and answers with it: same ``id`` and ``path``, new ``pinned_source``.
   Anything else on a held target is ``409 TARGET_IN_USE``. ``409
   SWAP_IN_FLIGHT`` (retryable) means the move is still coming up.
+* ``POST /v1/hotload/volumes/{id}:commit`` with ``{"tags"?, "update_head"?,
+  "expect"?}`` and an ``Idempotency-Key`` answers ``202`` with the mount's
+  ``write`` block. The same key replays the first answer.
 * ``GET /v1/hotload/volumes`` answers ``{"volumes": [...]}``.
 * ``GET`` / ``DELETE /v1/hotload/volumes/{id}`` read or detach one attachment.
+  Only this ``GET`` carries a writable attachment's ``write`` block.
 * ``GET /healthz`` answers ``204``.
-* Errors carry ``{"code", "message", "retryable"}``.
+* Errors carry ``{"code", "message", "retryable", "retry_after_sec"?}``, and
+  may carry a ``Retry-After`` header.
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self, TypeVar
+from typing import Any, Literal, Self, TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -40,14 +48,19 @@ from pydantic import BaseModel, ValidationError
 from baseten.bdn._useragent import user_agent
 from baseten.bdn.hotload._models import (
     AttachmentState,
+    CommittedVersion,
     ErrorBody,
     HotLoadAPIError,
     HotLoadAttachError,
+    HotLoadCommitError,
+    HotLoadCommitTimeoutError,
     HotLoadConnectionError,
     HotLoadError,
     HotLoadProtocolError,
     HotLoadTimeoutError,
     VolumeAttachment,
+    WriteState,
+    WriteStatus,
 )
 
 DEFAULT_SOCKET_PATH = Path("/bdn/hotload.sock")
@@ -67,6 +80,12 @@ _LOOKUP_TIMEOUT_SEC = 10.0
 _VOLUMES_PATH = "/v1/hotload/volumes"
 _HEALTH_PATH = "/healthz"
 _IDEMPOTENCY_HEADER = "Idempotency-Key"
+_RETRY_AFTER_HEADER = "Retry-After"
+# ASCII digits only: str.isdigit() also takes digits float() refuses, like "²".
+_DELAY_SECONDS = re.compile(r"[0-9]+")
+# How often a commit wait reads the mount's write status. Each read is a
+# GET the daemon answers from the mount's control socket.
+_COMMIT_POLL_INTERVAL_SEC = 1.0
 # Daemon ids are `vol_` followed by a ULID; anything else never names an
 # attachment, and `.`/`?`/`#` would be reinterpreted by URL parsing.
 _ATTACHMENT_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -75,10 +94,19 @@ _INTERRUPTED_HINT = (
     " as FAILED and holds its target until detached. Inspect list_attachments before"
     " retrying."
 )
+_COMMIT_INTERRUPTED_HINT = (
+    " The commit may have started on the node. Call commit again with the"
+    " error's idempotency_key to wait for it without starting another."
+)
+# The daemon takes 1 to 256 ASCII bytes; a header value also refuses controls.
+_IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e][\x20-\x7e]{0,254}[\x21-\x7e]|[\x21-\x7e]")
+
 
 # The daemon answers a move to another version this way when its own wait ran
 # out with the version still coming up; the same request answers once it has.
 _IN_FLIGHT_CODE = "SWAP_IN_FLIGHT"
+# While the move runs the daemon gives that answer at once, and each ask
+# makes it query the mount, so the client asks no faster than this.
 _IN_FLIGHT_POLL_INTERVAL_SEC = 1.0
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -94,15 +122,17 @@ class HotLoadClientOptions:
     request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC
     """Bound on one attach or detach. An attach resolves the source, acquires
     the shared view, and binds it before answering, so this bounds a cold
-    attach, not a round trip. It also bounds how long an attach keeps asking
-    while a move to another version is still in flight. Reads use a short
-    fixed bound."""
+    attach, not a round trip. For an attach it bounds the whole call: its
+    retries, and the time it keeps asking while a move to another version is
+    still in flight. Reads use a short fixed bound."""
 
     max_retries: int = DEFAULT_MAX_RETRIES
     """Retries after the first attempt, for failures that are safe to repeat."""
 
     retry_interval_sec: float = DEFAULT_RETRY_INTERVAL_SEC
-    """Pause between attempts."""
+    """Pause between attempts. When the daemon asks for a longer wait, as a
+    ``CLAIM_HELD`` attach does for up to the holder's 300 s lease, the client
+    waits that long instead, up to *request_timeout_sec* per pause."""
 
     def __post_init__(self) -> None:
         if self.request_timeout_sec <= 0:
@@ -182,8 +212,17 @@ class HotLoadClient:
         target: str,
         include: Sequence[str] = (),
         exclude: Sequence[str] = (),
+        mode: Literal["read", "writable"] = "read",
+        tag: str | None = None,
+        if_missing: Literal["empty"] | None = None,
+        claim_key: str | None = None,
+        on_abort: Literal["recover", "discard"] | None = None,
+        recovery_ttl_sec: int | None = None,
+        durability: Literal["fsync", "commit"] | None = None,
+        write_buffer_bytes: int | None = None,
+        privileged_xattrs: bool = False,
     ) -> VolumeAttachment:
-        """Attach ``source`` at ``/bdn/mounts/<target>`` and return it once readable.
+        """Attach ``source`` at ``/bdn/mounts/<target>`` and return it once usable.
 
         Each call mints one idempotency key and reuses it across its own
         retries, so a retried request cannot attach the same volume twice.
@@ -197,6 +236,14 @@ class HotLoadClient:
         follows a tag that has moved. Compare ``pinned_source`` before and
         after to see whether the version changed.
 
+        With ``mode="writable"`` the attachment is a writable mount seeded
+        from *source*. Writes under its path are published as a new version
+        by :meth:`commit`. Detaching it discards anything not yet committed.
+        The arguments after *mode* apply only to a writable attach, and
+        *include* and *exclude* only to a read attach, since a commit
+        publishes the whole tree. ``None`` leaves a field to the daemon's
+        default.
+
         Args:
             source: A BDN volume ref, ``bdn:<namespace>/<volume>`` optionally
                 pinned with ``@<digest>`` or ``:<tag>``. Paths inside a volume
@@ -206,8 +253,35 @@ class HotLoadClient:
                 Each name holds one attachment at a time.
             include: Glob filters selecting the files to materialize.
             exclude: Glob filters removing files from the selection.
+            mode: ``"read"`` for a read-only view, ``"writable"`` for a
+                writable mount. Writable needs the pod's ``write`` grant on
+                the namespace as well as ``read`` on *source*.
+            tag: The tag the writer means to publish. It names the recovery
+                tag, ``<tag>-recovery-<uid8>``, so it is at most 110 bytes.
+            if_missing: ``"empty"`` mounts an empty tree when *source*, a tag
+                or head, does not resolve; the first commit creates it.
+                Without it a missing source is ``SOURCE_RESOLUTION_FAILED``.
+            claim_key: The upload claim an empty seed takes, so one writer of
+                a missing source is elected. Defaults to *tag* on the daemon.
+                Another pod holding it is ``CLAIM_HELD``.
+            on_abort: What uncommitted writes become if the pod goes away:
+                ``"recover"`` (the daemon's default) commits them under the
+                recovery tag, ``"discard"`` drops them.
+            recovery_ttl_sec: How long a recovery version lives. Seven days
+                when ``None``.
+            durability: What ``fsync`` promises on the mount. ``"fsync"``
+                (the daemon's default) keeps synced bytes across a mount
+                crash. ``"commit"`` makes ``fsync`` return at once, and only
+                a commit is durable.
+            write_buffer_bytes: Unsealed bytes the mount may hold before a
+                write waits, at least two chunks. Required on nodes that
+                bound each pod's write buffers (``WRITE_BUFFER_REQUIRED``).
+            privileged_xattrs: Whether ``trusted.*``, ``security.*`` and
+                ``system.*`` xattrs may be set.
 
         Raises:
+            ValueError: A write argument with ``mode="read"``, or *include* or
+                *exclude* with ``mode="writable"``.
             HotLoadAttachError: The daemon answered with a ``FAILED``
                 attachment, which still holds the target; detach it first.
             HotLoadAPIError: The daemon rejected the request. On a held
@@ -218,13 +292,102 @@ class HotLoadClient:
                 attach may have completed or been abandoned on the node;
                 check :meth:`list_attachments`.
         """
+        request = _attach_request(
+            source,
+            target,
+            include,
+            exclude,
+            mode=mode,
+            tag=tag,
+            if_missing=if_missing,
+            claim_key=claim_key,
+            on_abort=on_abort,
+            recovery_ttl_sec=recovery_ttl_sec,
+            durability=durability,
+            write_buffer_bytes=write_buffer_bytes,
+            privileged_xattrs=privileged_xattrs,
+        )
         body = self._request(
             "POST",
             _VOLUMES_PATH,
-            json=_attach_request(source, target, include, exclude),
+            json=request,
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
+            deadline=_deadline(self._options, None),
         )
         return _ready_attachment(_parse(VolumeAttachment, body))
+
+    def commit(
+        self,
+        attachment_id: str,
+        *,
+        tags: Sequence[str] = (),
+        update_head: bool = False,
+        expect: Mapping[str, str | None] | None = None,
+        timeout_sec: float | None = None,
+        idempotency_key: str | None = None,
+    ) -> CommittedVersion:
+        """Publish a writable attachment's writes and return the version.
+
+        Waits until the origin holds the version. The mount keeps serving
+        reads and writes meanwhile, and what is written after the call
+        belongs to the next commit. A commit with nothing written since the
+        last one publishes the same tree under the new tags.
+
+        A call that raises :class:`HotLoadCommitTimeoutError` may still have
+        started the commit. Call again with the same arguments and the
+        error's ``idempotency_key`` to wait for it; the daemon answers the
+        commit that ran or is running, and starts it only if it never saw it.
+
+        The mount reports only its latest commit, and that report names no
+        commit. Resume before starting another commit on the attachment. A
+        resumed call that finds a version without one of its *tags* raises
+        rather than return the later commit's version, but with no tags, or
+        with the same tags on both, it cannot tell them apart.
+
+        Args:
+            attachment_id: A writable attachment's id.
+            tags: Tags to set on the version. ``head`` is not a tag; use
+                *update_head*.
+            update_head: Whether the version becomes the volume's head.
+            expect: Where each ref the commit moves is expected to point,
+                keyed by tag name or ``"head"``: a ``b3:`` digest, or
+                ``None`` for a ref that must not exist yet. The mount fills
+                in the ref its source names; every other moved ref needs an
+                entry (``INVALID_COMMIT``). A ref that moved fails the commit
+                with ``REF_MOVED``.
+            timeout_sec: Bound on the whole call, the commit request and the
+                wait for the version. Defaults to the client's request
+                timeout.
+            idempotency_key: The key the commit is sent under, 1 to 256
+                ASCII characters. A fresh one when ``None``. Pass the key
+                from a :class:`HotLoadCommitTimeoutError` to resume.
+
+        Raises:
+            HotLoadCommitError: The mount reported the commit ``FAILED``, the
+                attachment itself turned ``FAILED`` during the wait, or the
+                mount reports a later commit's version.
+            HotLoadCommitTimeoutError: The call ran out of time or its request
+                was cut off. The commit may continue on the node.
+            HotLoadAPIError: The daemon refused the commit, e.g.
+                ``NOT_WRITABLE`` or ``INVALID_TAG``.
+        """
+        key = _commit_key(idempotency_key)
+        deadline = _deadline(self._options, timeout_sec)
+        try:
+            body = self._request(
+                "POST",
+                _commit_path(attachment_id),
+                json=_commit_request(tags, update_head, expect),
+                headers={_IDEMPOTENCY_HEADER: key},
+                idempotent=True,
+                deadline=deadline,
+            )
+        except (HotLoadTimeoutError, HotLoadConnectionError) as error:
+            raise _commit_cut_off(attachment_id, key, error) from error
+        version = _commit_outcome(attachment_id, _parse(WriteStatus, body), tags)
+        if version is not None:
+            return version
+        return self._await_commit(attachment_id, key, tags, deadline)
 
     def list_attachments(self) -> list[VolumeAttachment]:
         """List this pod's attachments, including ``FAILED`` ones."""
@@ -239,7 +402,10 @@ class HotLoadClient:
         return _parse(VolumeAttachment, body)
 
     def detach(self, attachment_id: str) -> None:
-        """Remove the attachment's bind from ``/bdn/mounts``. Returns once it is gone."""
+        """Remove the attachment's bind from ``/bdn/mounts``. Returns once it is gone.
+
+        A writable attachment's uncommitted writes are discarded first.
+        """
         self._request("DELETE", _volume_path(attachment_id))
 
     def healthy(self) -> bool:
@@ -267,6 +433,28 @@ class HotLoadClient:
     def __exit__(self, *args: object) -> None:
         self.close()
 
+    def _await_commit(
+        self, attachment_id: str, key: str, tags: Sequence[str], deadline: float
+    ) -> CommittedVersion:
+        while True:
+            write: WriteStatus | None = None
+            failure: HotLoadError | None = None
+            try:
+                body = self._request(
+                    "GET",
+                    _volume_path(attachment_id),
+                    timeout_sec=_LOOKUP_TIMEOUT_SEC,
+                    deadline=deadline,
+                )
+                write = _polled_write(_parse(VolumeAttachment, body), key)
+            except HotLoadError as error:
+                failure = _poll_failure(error)
+            version = _commit_outcome(attachment_id, write, tags)
+            if version is not None:
+                return version
+            _check_commit_deadline(attachment_id, key, deadline, failure)
+            time.sleep(_COMMIT_POLL_INTERVAL_SEC)
+
     def _request(
         self,
         method: str,
@@ -276,33 +464,41 @@ class HotLoadClient:
         headers: Mapping[str, str] | None = None,
         timeout_sec: float | None = None,
         max_retries: int | None = None,
+        idempotent: bool = False,
+        deadline: float | None = None,
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
-        timeout = _timeout(self._options, timeout_sec)
-        in_flight_deadline = time.monotonic() + self._options.request_timeout_sec
         attempt = 0
+        in_flight: HotLoadAPIError | None = None
         while True:
             attempt += 1
+            pause = self._options.retry_interval_sec
+            timeout = _attempt_timeout(self._options, timeout_sec, deadline)
             try:
                 response = self._http_client.request(
                     method, path, json=json, headers=headers, timeout=timeout
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
-                if attempt == attempts or not _retry_http_error(error, method):
-                    raise _http_failure(
-                        error, method, self._options.socket_path
+                if (
+                    attempt == attempts
+                    or not _retry_http_error(error, method, idempotent)
+                    or _out_of_time(deadline, pause)
+                ):
+                    raise _request_failure(
+                        error, method, self._options.socket_path, idempotent, in_flight
                     ) from error
             except HotLoadAPIError as error:
-                if _still_in_flight(error):
-                    if time.monotonic() >= in_flight_deadline:
-                        raise
-                    attempt -= 1
-                    time.sleep(_IN_FLIGHT_POLL_INTERVAL_SEC)
-                    continue
-                if attempt == attempts or not error.retryable:
+                waiting = _waits_out(error, deadline)
+                pause = _retry_pause(self._options, error, timeout_sec, waiting)
+                if not error.retryable or _out_of_time(deadline, pause):
                     raise
-            time.sleep(self._options.retry_interval_sec)
+                if waiting:
+                    attempt -= 1
+                    in_flight = error
+                elif attempt == attempts:
+                    raise
+            time.sleep(pause)
 
 
 class AsyncHotLoadClient:
@@ -358,15 +554,69 @@ class AsyncHotLoadClient:
         target: str,
         include: Sequence[str] = (),
         exclude: Sequence[str] = (),
+        mode: Literal["read", "writable"] = "read",
+        tag: str | None = None,
+        if_missing: Literal["empty"] | None = None,
+        claim_key: str | None = None,
+        on_abort: Literal["recover", "discard"] | None = None,
+        recovery_ttl_sec: int | None = None,
+        durability: Literal["fsync", "commit"] | None = None,
+        write_buffer_bytes: int | None = None,
+        privileged_xattrs: bool = False,
     ) -> VolumeAttachment:
         """Attach ``source`` at ``/bdn/mounts/<target>``. See :meth:`HotLoadClient.attach`."""
+        request = _attach_request(
+            source,
+            target,
+            include,
+            exclude,
+            mode=mode,
+            tag=tag,
+            if_missing=if_missing,
+            claim_key=claim_key,
+            on_abort=on_abort,
+            recovery_ttl_sec=recovery_ttl_sec,
+            durability=durability,
+            write_buffer_bytes=write_buffer_bytes,
+            privileged_xattrs=privileged_xattrs,
+        )
         body = await self._request(
             "POST",
             _VOLUMES_PATH,
-            json=_attach_request(source, target, include, exclude),
+            json=request,
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
+            deadline=_deadline(self._options, None),
         )
         return _ready_attachment(_parse(VolumeAttachment, body))
+
+    async def commit(
+        self,
+        attachment_id: str,
+        *,
+        tags: Sequence[str] = (),
+        update_head: bool = False,
+        expect: Mapping[str, str | None] | None = None,
+        timeout_sec: float | None = None,
+        idempotency_key: str | None = None,
+    ) -> CommittedVersion:
+        """Publish a writable attachment's writes. See :meth:`HotLoadClient.commit`."""
+        key = _commit_key(idempotency_key)
+        deadline = _deadline(self._options, timeout_sec)
+        try:
+            body = await self._request(
+                "POST",
+                _commit_path(attachment_id),
+                json=_commit_request(tags, update_head, expect),
+                headers={_IDEMPOTENCY_HEADER: key},
+                idempotent=True,
+                deadline=deadline,
+            )
+        except (HotLoadTimeoutError, HotLoadConnectionError) as error:
+            raise _commit_cut_off(attachment_id, key, error) from error
+        version = _commit_outcome(attachment_id, _parse(WriteStatus, body), tags)
+        if version is not None:
+            return version
+        return await self._await_commit(attachment_id, key, tags, deadline)
 
     async def list_attachments(self) -> list[VolumeAttachment]:
         """List this pod's attachments, including ``FAILED`` ones."""
@@ -383,7 +633,7 @@ class AsyncHotLoadClient:
         return _parse(VolumeAttachment, body)
 
     async def detach(self, attachment_id: str) -> None:
-        """Remove the attachment's bind from ``/bdn/mounts``. Returns once it is gone."""
+        """Remove the attachment's bind. See :meth:`HotLoadClient.detach`."""
         await self._request("DELETE", _volume_path(attachment_id))
 
     async def healthy(self) -> bool:
@@ -407,6 +657,28 @@ class AsyncHotLoadClient:
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
+    async def _await_commit(
+        self, attachment_id: str, key: str, tags: Sequence[str], deadline: float
+    ) -> CommittedVersion:
+        while True:
+            write: WriteStatus | None = None
+            failure: HotLoadError | None = None
+            try:
+                body = await self._request(
+                    "GET",
+                    _volume_path(attachment_id),
+                    timeout_sec=_LOOKUP_TIMEOUT_SEC,
+                    deadline=deadline,
+                )
+                write = _polled_write(_parse(VolumeAttachment, body), key)
+            except HotLoadError as error:
+                failure = _poll_failure(error)
+            version = _commit_outcome(attachment_id, write, tags)
+            if version is not None:
+                return version
+            _check_commit_deadline(attachment_id, key, deadline, failure)
+            await asyncio.sleep(_COMMIT_POLL_INTERVAL_SEC)
+
     async def _request(
         self,
         method: str,
@@ -416,33 +688,41 @@ class AsyncHotLoadClient:
         headers: Mapping[str, str] | None = None,
         timeout_sec: float | None = None,
         max_retries: int | None = None,
+        idempotent: bool = False,
+        deadline: float | None = None,
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
-        timeout = _timeout(self._options, timeout_sec)
-        in_flight_deadline = time.monotonic() + self._options.request_timeout_sec
         attempt = 0
+        in_flight: HotLoadAPIError | None = None
         while True:
             attempt += 1
+            pause = self._options.retry_interval_sec
+            timeout = _attempt_timeout(self._options, timeout_sec, deadline)
             try:
                 response = await self._http_client.request(
                     method, path, json=json, headers=headers, timeout=timeout
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
-                if attempt == attempts or not _retry_http_error(error, method):
-                    raise _http_failure(
-                        error, method, self._options.socket_path
+                if (
+                    attempt == attempts
+                    or not _retry_http_error(error, method, idempotent)
+                    or _out_of_time(deadline, pause)
+                ):
+                    raise _request_failure(
+                        error, method, self._options.socket_path, idempotent, in_flight
                     ) from error
             except HotLoadAPIError as error:
-                if _still_in_flight(error):
-                    if time.monotonic() >= in_flight_deadline:
-                        raise
-                    attempt -= 1
-                    await asyncio.sleep(_IN_FLIGHT_POLL_INTERVAL_SEC)
-                    continue
-                if attempt == attempts or not error.retryable:
+                waiting = _waits_out(error, deadline)
+                pause = _retry_pause(self._options, error, timeout_sec, waiting)
+                if not error.retryable or _out_of_time(deadline, pause):
                     raise
-            await asyncio.sleep(self._options.retry_interval_sec)
+                if waiting:
+                    attempt -= 1
+                    in_flight = error
+                elif attempt == attempts:
+                    raise
+            await asyncio.sleep(pause)
 
 
 class _AttachmentList(BaseModel):
@@ -481,20 +761,85 @@ def _attempts(options: HotLoadClientOptions, max_retries: int | None) -> int:
     return (options.max_retries if max_retries is None else max_retries) + 1
 
 
-def _timeout(options: HotLoadClientOptions, timeout_sec: float | None) -> httpx.Timeout:
-    return _request_timeout(
+def _attempt_timeout(
+    options: HotLoadClientOptions, timeout_sec: float | None, deadline: float | None
+) -> httpx.Timeout:
+    read_timeout_sec = (
         options.request_timeout_sec if timeout_sec is None else timeout_sec
     )
+    if deadline is not None:
+        read_timeout_sec = min(read_timeout_sec, _remaining(deadline))
+    return _request_timeout(read_timeout_sec)
+
+
+def _remaining(deadline: float) -> float:
+    # httpx needs a positive bound; callers check the deadline themselves.
+    return max(deadline - time.monotonic(), 0.001)
+
+
+def _out_of_time(deadline: float | None, pause: float) -> bool:
+    return deadline is not None and time.monotonic() + pause >= deadline
 
 
 def _attach_request(
-    source: str, target: str, include: Sequence[str], exclude: Sequence[str]
+    source: str,
+    target: str,
+    include: Sequence[str],
+    exclude: Sequence[str],
+    *,
+    mode: Literal["read", "writable"],
+    tag: str | None,
+    if_missing: Literal["empty"] | None,
+    claim_key: str | None,
+    on_abort: Literal["recover", "discard"] | None,
+    recovery_ttl_sec: int | None,
+    durability: Literal["fsync", "commit"] | None,
+    write_buffer_bytes: int | None,
+    privileged_xattrs: bool,
 ) -> dict[str, Any]:
-    body: dict[str, Any] = {"source": source, "target": target}
-    if include:
-        body["include"] = list(include)
-    if exclude:
-        body["exclude"] = list(exclude)
+    # 64-bit fields cross the wire as decimal strings.
+    write_fields: dict[str, Any] = {
+        "tag": tag,
+        "if_missing": if_missing,
+        "claim_key": claim_key,
+        "on_abort": on_abort,
+        "recovery_ttl_sec": None if recovery_ttl_sec is None else str(recovery_ttl_sec),
+        "durability": durability,
+        "write_buffer_bytes": (
+            None if write_buffer_bytes is None else str(write_buffer_bytes)
+        ),
+        "privileged_xattrs": privileged_xattrs or None,
+    }
+    write_fields = {
+        name: value for name, value in write_fields.items() if value is not None
+    }
+    if mode == "read":
+        if write_fields:
+            raise ValueError(f"{', '.join(write_fields)} apply only to mode='writable'")
+        body: dict[str, Any] = {"source": source, "target": target}
+        if include:
+            body["include"] = list(include)
+        if exclude:
+            body["exclude"] = list(exclude)
+        return body
+    if mode == "writable":
+        if include or exclude:
+            raise ValueError(
+                "a writable attach takes no include or exclude;"
+                " its commit publishes the whole tree"
+            )
+        return {"mode": mode, "source": source, "target": target, **write_fields}
+    raise ValueError(f"mode must be 'read' or 'writable', not {mode!r}")
+
+
+def _commit_request(
+    tags: Sequence[str], update_head: bool, expect: Mapping[str, str | None] | None
+) -> dict[str, Any]:
+    if isinstance(tags, str):
+        raise TypeError("tags must be a sequence of tag names, not one string")
+    body: dict[str, Any] = {"tags": list(tags), "update_head": update_head}
+    if expect:
+        body["expect"] = dict(expect)
     return body
 
 
@@ -506,28 +851,170 @@ def _volume_path(attachment_id: str) -> str:
     return f"{_VOLUMES_PATH}/{attachment_id}"
 
 
+def _commit_path(attachment_id: str) -> str:
+    return f"{_volume_path(attachment_id)}:commit"
+
+
+def _deadline(options: HotLoadClientOptions, timeout_sec: float | None) -> float:
+    if timeout_sec is not None and timeout_sec <= 0:
+        raise ValueError("timeout_sec must be positive")
+    bound = options.request_timeout_sec if timeout_sec is None else timeout_sec
+    return time.monotonic() + bound
+
+
+def _polled_write(attachment: VolumeAttachment, key: str) -> WriteStatus | None:
+    """The mount's write status from one read during a commit wait.
+
+    The daemon leaves ``write`` out while the mount does not answer. Once it
+    also reports the attachment ``FAILED`` the mount is gone, and waiting out
+    the timeout would tell the caller nothing more.
+    """
+    if attachment.write is None and attachment.state is AttachmentState.FAILED:
+        raise HotLoadCommitError(
+            attachment.id,
+            None,
+            reason=(
+                "the attachment is FAILED and its mount does not answer. If the"
+                " daemon brings the attachment back, call commit again with the"
+                " same arguments and this error's idempotency_key"
+            ),
+            idempotency_key=key,
+        )
+    return attachment.write
+
+
+def _commit_outcome(
+    attachment_id: str, write: WriteStatus | None, tags: Sequence[str]
+) -> CommittedVersion | None:
+    """The version a settled commit published, or ``None`` while it runs.
+
+    A missing ``write`` block means the mount did not answer this read, so
+    the wait goes on.
+    """
+    if write is None or write.state is WriteState.COMMITTING:
+        return None
+    if write.state is WriteState.COMMITTED:
+        if write.committed is None:
+            raise HotLoadProtocolError(
+                f"Hot Load attachment {attachment_id} reports committed without a version"
+            )
+        # The status describes the mount's latest commit and names no key. A
+        # version without a tag this call asked for is a later commit's.
+        if not set(tags) <= set(write.committed.tags):
+            raise HotLoadCommitError(
+                attachment_id,
+                write,
+                reason=(
+                    "the mount reports a later commit, "
+                    f"{write.committed.digest} with tags {list(write.committed.tags)},"
+                    " so this commit's own version is not available"
+                ),
+            )
+        return write.committed
+    raise HotLoadCommitError(attachment_id, write)
+
+
+def _poll_failure(error: HotLoadError) -> HotLoadError:
+    """Return a failed status read the commit wait polls through, or raise it.
+
+    The commit runs on the node whatever this pod's reads do, so a read that
+    failed for a reason that passes (the mount restarting, the daemon slow to
+    answer) is no answer about the commit.
+    """
+    if isinstance(error, (HotLoadConnectionError, HotLoadTimeoutError)):
+        return error
+    if isinstance(error, HotLoadAPIError) and error.retryable:
+        return error
+    raise error
+
+
+def _check_commit_deadline(
+    attachment_id: str, key: str, deadline: float, failure: HotLoadError | None
+) -> None:
+    if time.monotonic() >= deadline:
+        raise HotLoadCommitTimeoutError(
+            f"Hot Load commit of {attachment_id} did not finish in time."
+            + _COMMIT_INTERRUPTED_HINT,
+            attachment_id,
+            key,
+        ) from failure
+
+
+def _commit_cut_off(
+    attachment_id: str, key: str, error: HotLoadError
+) -> HotLoadCommitTimeoutError:
+    return HotLoadCommitTimeoutError(
+        f"Hot Load commit of {attachment_id} was cut off: {error}"
+        + _COMMIT_INTERRUPTED_HINT,
+        attachment_id,
+        key,
+    )
+
+
+def _commit_key(idempotency_key: str | None) -> str:
+    if idempotency_key is None:
+        return uuid.uuid4().hex
+    if not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+        raise ValueError("idempotency_key must be 1 to 256 printable ASCII characters")
+    return idempotency_key
+
+
 def _never_sent(error: httpx.HTTPError) -> bool:
     return isinstance(
         error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
     )
 
 
-def _retry_http_error(error: httpx.HTTPError, method: str) -> bool:
+def _retry_http_error(error: httpx.HTTPError, method: str, idempotent: bool) -> bool:
     # A request the daemon never saw can be repeated by any method. Once it may
-    # have been sent, only GET is safe: repeating an attach would replay the
-    # key onto a record the daemon may have abandoned, and a repeated detach
-    # would report NOT_FOUND for a delete that went through.
+    # have been sent, only GET and a commit are safe: the daemon answers a
+    # repeated commit key as it answered the first. Repeating an attach would
+    # replay the key onto a record the daemon may have abandoned, and a
+    # repeated detach would report NOT_FOUND for a delete that went through.
     if not isinstance(error, httpx.TransportError):
         return False
-    return _never_sent(error) or method == "GET"
+    return _never_sent(error) or method == "GET" or idempotent
 
 
-def _still_in_flight(error: HotLoadAPIError) -> bool:
-    return error.retryable and error.code == _IN_FLIGHT_CODE
+def _retry_pause(
+    options: HotLoadClientOptions,
+    error: HotLoadAPIError,
+    timeout_sec: float | None,
+    waiting: bool,
+) -> float:
+    # The daemon's wait, capped so a long or mistaken hint cannot stall a
+    # call for longer than one of its own attempts may take.
+    wait = max(options.retry_interval_sec, error.retry_after_sec or 0.0)
+    if waiting:
+        wait = max(wait, _IN_FLIGHT_POLL_INTERVAL_SEC)
+    return min(
+        wait, options.request_timeout_sec if timeout_sec is None else timeout_sec
+    )
+
+
+def _waits_out(error: HotLoadAPIError, deadline: float | None) -> bool:
+    # A move still coming up is waited out to the call's deadline and does not
+    # spend a retry. Without a deadline nothing would end that wait.
+    return deadline is not None and error.retryable and error.code == _IN_FLIGHT_CODE
+
+
+def _request_failure(
+    error: httpx.HTTPError,
+    method: str,
+    socket_path: Path,
+    idempotent: bool,
+    in_flight: HotLoadAPIError | None,
+) -> HotLoadError:
+    failure = _http_failure(error, method, socket_path, idempotent)
+    # An attempt that ran out of time while waiting out a move says less than
+    # the daemon's last answer did: the move was still coming up.
+    if in_flight is not None and isinstance(failure, HotLoadTimeoutError):
+        return in_flight
+    return failure
 
 
 def _http_failure(
-    error: httpx.HTTPError, method: str, socket_path: Path
+    error: httpx.HTTPError, method: str, socket_path: Path, idempotent: bool
 ) -> HotLoadError:
     if not isinstance(error, httpx.TransportError):
         return HotLoadProtocolError(
@@ -537,7 +1024,8 @@ def _http_failure(
         return HotLoadConnectionError(
             f"could not connect to Hot Load through {socket_path}: {error}"
         )
-    hint = "" if method == "GET" else _INTERRUPTED_HINT
+    # A commit's caller wraps this error with its own hint.
+    hint = "" if method == "GET" or idempotent else _INTERRUPTED_HINT
     if isinstance(error, httpx.TimeoutException):
         return HotLoadTimeoutError(
             f"Hot Load {method} through {socket_path} timed out.{hint}"
@@ -557,9 +1045,24 @@ def _classify_response(response: httpx.Response) -> bytes:
         raise HotLoadProtocolError(
             f"Hot Load returned HTTP {response.status_code} without a valid error body"
         ) from error
+    retry_after_sec = parsed.retry_after_sec
+    if retry_after_sec is None:
+        retry_after_sec = _retry_after_header(response)
     raise HotLoadAPIError(
-        response.status_code, parsed.code, parsed.message, parsed.retryable
+        response.status_code,
+        parsed.code,
+        parsed.message,
+        parsed.retryable,
+        retry_after_sec,
     )
+
+
+def _retry_after_header(response: httpx.Response) -> float | None:
+    # Only the delay-seconds form; the daemon never sends an HTTP date.
+    value = response.headers.get(_RETRY_AFTER_HEADER)
+    if value is None or not _DELAY_SECONDS.fullmatch(value.strip()):
+        return None
+    return float(value)
 
 
 def _parse(model: type[_ModelT], body: bytes) -> _ModelT:
