@@ -52,6 +52,12 @@ class Recorder:
         self.calls.append("resume")
 
 
+def unix_socket() -> socket.socket:
+    if sys.platform == "win32":
+        pytest.skip("the hook server listens on a Unix socket")
+    return socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+
 def call(
     path: str,
     method: str,
@@ -64,7 +70,7 @@ def call(
     headers = "Host: localhost\r\nConnection: close\r\nContent-Length: 0\r\n"
     if accept_json:
         headers += "Accept: application/json\r\n"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    with unix_socket() as client:
         client.settimeout(timeout_sec)
         client.connect(path)
         client.sendall(f"{method} {route} HTTP/1.1\r\n{headers}\r\n".encode())
@@ -234,7 +240,7 @@ def test_a_second_register_fails(socket_path: str) -> None:
 @unix_only
 def test_a_socket_another_process_serves_is_left_alone(socket_path: str) -> None:
     recorder = Recorder()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    with unix_socket() as listener:
         listener.bind(socket_path)
         listener.listen()
         with pytest.raises(snapshot.SnapshotError, match="served by another process"):
@@ -244,7 +250,7 @@ def test_a_socket_another_process_serves_is_left_alone(socket_path: str) -> None
 
 @unix_only
 def test_a_socket_file_left_by_an_exited_process_is_replaced(socket_path: str) -> None:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+    with unix_socket() as stale:
         stale.bind(socket_path)
     recorder = Recorder()
     snapshot.register(pause=recorder.pause, resume=recorder.resume)

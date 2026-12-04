@@ -24,6 +24,7 @@ import http.client
 import json
 import logging
 import os
+import sys
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
@@ -46,6 +47,7 @@ MAX_HEADER_BYTES = 16 * 1024
 # sun_path holds 108 bytes on Linux, including the terminating NUL.
 MAX_SOCKET_PATH_BYTES = 107
 PROBE_TIMEOUT_SEC = 1.0
+_WINDOWS_UNSUPPORTED = "the snapshot hooks need a Unix socket, so Linux or macOS"
 
 _REASONS = {
     200: "OK",
@@ -143,6 +145,8 @@ class HookServer:
         self._routes = dict(routes)
 
     async def start(self, socket_path: str) -> asyncio.Server:
+        if sys.platform == "win32":
+            raise SnapshotError(_WINDOWS_UNSUPPORTED)
         if len(os.fsencode(socket_path)) > MAX_SOCKET_PATH_BYTES:
             raise SnapshotError(
                 f"{socket_path} is longer than {MAX_SOCKET_PATH_BYTES} bytes, "
@@ -236,6 +240,8 @@ async def _accepts_connections(path: str) -> bool:
     """Whether a live process listens on the Unix socket ``path``. A connect
     still pending after PROBE_TIMEOUT_SEC counts: only a live listener with a
     full backlog leaves one pending."""
+    if sys.platform == "win32":
+        raise SnapshotError(_WINDOWS_UNSUPPORTED)
     try:
         _, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(path), PROBE_TIMEOUT_SEC
