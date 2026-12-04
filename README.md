@@ -150,6 +150,60 @@ Read and writable attachments differ in these ways:
 - Read attachments of one version share a mount on the node. Each writable
   attachment has a mount of its own.
 
+## GPU snapshot hooks
+
+With GPU snapshots on (`runtime.gpu_snapshot.enabled: true` in the truss
+config), Baseten captures a model's container once it is up and starts later
+replicas from that capture. `baseten.bdn.snapshot` lets the model prepare for
+the capture and pick up again after it. For example, the capture holds all of
+the GPU's memory, so a model can free what it can rebuild to make the snapshot
+smaller, and bring it back afterwards.
+
+```python
+from baseten.bdn import snapshot
+
+
+class Model:
+    def load(self):
+        self.engine = build_engine()
+        snapshot.register(pause=self.engine.sleep, resume=self.engine.wake_up)
+```
+
+- Call `register()` once per replica, in the process that owns the engine.
+  A second call raises `SnapshotError`.
+- `pause` runs once, before the capture. It stops GPU work and gets the model
+  ready for the capture, such as by freeing GPU memory, in every process that
+  uses the GPU, since the whole replica is frozen together.
+- `resume` runs after the capture, in the captured container and in every
+  container restored from it. It undoes what `pause` did, redoes anything that
+  must be fresh after a restore, such as secrets, connections and random
+  seeds, and returns once the model can serve. A replica whose capture another
+  replica took never pauses, and its resume is skipped.
+- A hook that raises is reported to Baseten as a failure, and every later
+  pause or resume in the replica fails too, since a hook that stopped halfway
+  may not be safe to run again.
+- A plain function runs in a worker thread. An `async def` function runs on
+  the event loop that called `register()`, or on the SDK's own loop when
+  `register()` was called outside one, as in truss `load()`.
+- Where GPU snapshots are off, or outside Baseten, `register()` logs one line
+  and the hooks are never called, so the same code runs everywhere.
+
+The capture waits until the model's health check passes. A start script that
+registers before the server it launches is fully up, such as one that starts
+several GPU worker processes, also holds the capture until everything is
+loaded:
+
+```python
+handle = snapshot.register(pause=pause_all, resume=resume_all, hold_capture=True)
+server = subprocess.Popen(["uvicorn", "app:app", "--workers", "4"])
+wait_for_workers(4)  # every worker is loaded
+handle.ready_for_capture()
+server.wait()
+```
+
+Register before starting the server: once the health check passes, Baseten
+waits only 30 seconds for the hooks before it captures without them.
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/).
