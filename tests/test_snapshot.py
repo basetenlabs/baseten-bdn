@@ -10,24 +10,16 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 
 import pytest
 
 from baseten.bdn import snapshot
-from baseten.bdn.snapshot import _registration
 
 unix_only = pytest.mark.skipif(
     sys.platform == "win32", reason="the hook server listens on a Unix socket"
 )
-
-
-@pytest.fixture(autouse=True)
-def forget_registration() -> Iterator[None]:
-    yield
-    current = _registration._current
-    if current is not None:
-        current._close()
 
 
 @pytest.fixture
@@ -39,6 +31,11 @@ def socket_path(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.delenv("SNAPSHOT_STARTUP_TARGET", raising=False)
     yield path
     shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture
+def no_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SNAPSHOT_SERVER_SOCKET", raising=False)
 
 
 class Recorder:
@@ -58,6 +55,20 @@ def unix_socket() -> socket.socket:
     return socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
 
+def send(path: str, request: bytes, timeout_sec: float = 5.0) -> tuple[int, bytes]:
+    with unix_socket() as client:
+        client.settimeout(timeout_sec)
+        client.connect(path)
+        client.sendall(request)
+        response = b""
+        while chunk := client.recv(65536):
+            response += chunk
+    if not response:
+        raise ConnectionResetError("the hook server closed without an answer")
+    head, _, body = response.partition(b"\r\n\r\n")
+    return int(head.split()[1]), body
+
+
 def call(
     path: str,
     method: str,
@@ -70,60 +81,68 @@ def call(
     headers = "Host: localhost\r\nConnection: close\r\nContent-Length: 0\r\n"
     if accept_json:
         headers += "Accept: application/json\r\n"
-    with unix_socket() as client:
-        client.settimeout(timeout_sec)
-        client.connect(path)
-        client.sendall(f"{method} {route} HTTP/1.1\r\n{headers}\r\n".encode())
-        response = b""
-        while chunk := client.recv(65536):
-            response += chunk
-    head, _, body = response.partition(b"\r\n\r\n")
-    return int(head.split()[1]), body
+    request = f"{method} {route} HTTP/1.1\r\n{headers}\r\n".encode()
+    return send(path, request, timeout_sec)
 
 
-def test_without_a_socket_register_serves_nothing(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.usefixtures("no_socket")
+def test_without_a_socket_the_server_serves_nothing(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.delenv("SNAPSHOT_SERVER_SOCKET", raising=False)
     caplog.set_level(logging.INFO, logger="baseten.bdn.snapshot")
     recorder = Recorder()
 
-    registration = snapshot.register(
+    with snapshot.HookServer(
         pause=recorder.pause, resume=recorder.resume, hold_capture=True
-    )
-    registration.ready_for_capture()
+    ) as hooks:
+        hooks.ready_for_capture()
 
     assert "GPU snapshots are off for this container" in caplog.text
-    with pytest.raises(snapshot.SnapshotError, match="already called"):
-        snapshot.register(pause=recorder.pause, resume=recorder.resume)
+
+
+@pytest.mark.usefixtures("no_socket")
+def test_a_server_starts_once() -> None:
+    recorder = Recorder()
+    hooks = snapshot.HookServer(pause=recorder.pause, resume=recorder.resume)
+    hooks.start()
+    with pytest.raises(snapshot.SnapshotError, match="already started"):
+        hooks.start()
 
 
 def test_a_relative_socket_path_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SNAPSHOT_SERVER_SOCKET", "hooks.sock")
     recorder = Recorder()
+    hooks = snapshot.HookServer(pause=recorder.pause, resume=recorder.resume)
     with pytest.raises(snapshot.SnapshotError, match="absolute path"):
-        snapshot.register(pause=recorder.pause, resume=recorder.resume)
+        hooks.start()
 
 
-def test_ready_for_capture_needs_hold_capture(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("SNAPSHOT_SERVER_SOCKET", raising=False)
+def test_ready_for_capture_needs_hold_capture() -> None:
     recorder = Recorder()
-    registration = snapshot.register(pause=recorder.pause, resume=recorder.resume)
+    hooks = snapshot.HookServer(pause=recorder.pause, resume=recorder.resume)
     with pytest.raises(snapshot.SnapshotError, match="hold_capture=True"):
-        registration.ready_for_capture()
+        hooks.ready_for_capture()
+
+
+def test_hook_server_refuses_async_hooks() -> None:
+    async def pause() -> None:
+        pass
+
+    recorder = Recorder()
+    with pytest.raises(TypeError, match="AsyncHookServer"):
+        snapshot.HookServer(pause=pause, resume=recorder.resume)
 
 
 @unix_only
 def test_pause_and_resume_each_run_once(socket_path: str) -> None:
     recorder = Recorder()
-    snapshot.register(pause=recorder.pause, resume=recorder.resume)
-
-    assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
-    assert call(socket_path, "POST", "/snapshot/pause")[0] == 204
-    assert call(socket_path, "POST", "/snapshot/pause")[0] == 204
-    assert recorder.calls == ["pause"]
-    assert call(socket_path, "POST", "/snapshot/resume")[0] == 204
-    assert call(socket_path, "POST", "/snapshot/resume")[0] == 204
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
+        assert call(socket_path, "POST", "/snapshot/pause")[0] == 204
+        assert call(socket_path, "POST", "/snapshot/pause")[0] == 204
+        assert recorder.calls == ["pause"]
+        assert call(socket_path, "POST", "/snapshot/resume")[0] == 204
+        assert call(socket_path, "POST", "/snapshot/resume")[0] == 204
     assert recorder.calls == ["pause", "resume"]
 
 
@@ -132,10 +151,9 @@ def test_resume_without_pause_skips_the_hook(socket_path: str) -> None:
     # Another replica took the capture, so the supervisor resumes this one
     # without pausing it.
     recorder = Recorder()
-    snapshot.register(pause=recorder.pause, resume=recorder.resume)
-
-    assert call(socket_path, "POST", "/snapshot/resume")[0] == 204
-    status, body = call(socket_path, "POST", "/snapshot/pause")
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        assert call(socket_path, "POST", "/snapshot/resume")[0] == 204
+        status, body = call(socket_path, "POST", "/snapshot/pause")
 
     assert recorder.calls == []
     assert status == 500
@@ -145,9 +163,8 @@ def test_resume_without_pause_skips_the_hook(socket_path: str) -> None:
 @unix_only
 def test_pause_reports_its_phase(socket_path: str) -> None:
     recorder = Recorder()
-    snapshot.register(pause=recorder.pause, resume=recorder.resume)
-
-    status, body = call(socket_path, "POST", "/snapshot/pause", accept_json=True)
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        status, body = call(socket_path, "POST", "/snapshot/pause", accept_json=True)
 
     assert status == 200
     [phase] = json.loads(body)["phases"]
@@ -165,86 +182,108 @@ def test_a_failed_hook_fails_every_later_call(socket_path: str) -> None:
         raise RuntimeError("out of memory")
 
     recorder = Recorder()
-    snapshot.register(pause=pause, resume=recorder.resume)
-
-    status, body = call(socket_path, "POST", "/snapshot/pause", accept_json=True)
-    assert status == 500
-    answer = json.loads(body)
-    assert "out of memory" in answer["error"]
-    [phase] = answer["phases"]
-    assert phase["outcome"] == "failed"
-    assert phase["error_type"] == "RuntimeError"
-
-    for route in ("/snapshot/pause", "/snapshot/resume"):
-        status, body = call(socket_path, "POST", route)
+    with snapshot.HookServer(pause=pause, resume=recorder.resume):
+        status, body = call(socket_path, "POST", "/snapshot/pause", accept_json=True)
         assert status == 500
-        assert b"an earlier hook failed" in body
+        answer = json.loads(body)
+        assert "out of memory" in answer["error"]
+        [phase] = answer["phases"]
+        assert phase["outcome"] == "failed"
+        assert phase["error_type"] == "RuntimeError"
+
+        for route in ("/snapshot/pause", "/snapshot/resume"):
+            status, body = call(socket_path, "POST", route)
+            assert status == 500
+            assert b"an earlier hook failed" in body
     assert attempts == ["pause"]
     assert recorder.calls == []
 
 
 @unix_only
-def test_a_hook_that_returns_an_awaitable_fails(socket_path: str) -> None:
+def test_a_plain_hook_that_returns_an_awaitable_fails(socket_path: str) -> None:
     async def sleep() -> None:
         pass
 
     recorder = Recorder()
-    snapshot.register(pause=lambda: sleep(), resume=recorder.resume)
-
-    status, body = call(socket_path, "POST", "/snapshot/pause")
+    with snapshot.HookServer(pause=lambda: sleep(), resume=recorder.resume):
+        status, body = call(socket_path, "POST", "/snapshot/pause")
 
     assert status == 500
     assert b"returned an awaitable" in body
 
 
 @unix_only
-async def test_async_hooks_run_on_the_loop_that_registered(socket_path: str) -> None:
+async def test_async_hooks_run_on_the_servers_loop(socket_path: str) -> None:
     loops = []
 
     async def pause() -> None:
         loops.append(asyncio.get_running_loop())
 
-    recorder = Recorder()
-    snapshot.register(pause=pause, resume=recorder.resume)
+    async def resume() -> None:
+        loops.append(asyncio.get_running_loop())
 
-    status, _ = await asyncio.to_thread(call, socket_path, "POST", "/snapshot/pause")
+    async with snapshot.AsyncHookServer(pause=pause, resume=resume):
+        for route in ("/snapshot/pause", "/snapshot/resume"):
+            status, _ = await asyncio.to_thread(call, socket_path, "POST", route)
+            assert status == 204
+
+    assert loops == [asyncio.get_running_loop()] * 2
+
+
+@unix_only
+async def test_an_async_hook_that_returns_no_awaitable_fails(socket_path: str) -> None:
+    # Deliberately wrong: plain functions where AsyncHookServer wants awaitables.
+    recorder = Recorder()
+    hooks = snapshot.AsyncHookServer(
+        pause=recorder.pause,  # ty: ignore[invalid-argument-type]
+        resume=recorder.resume,  # ty: ignore[invalid-argument-type]
+    )
+    async with hooks:
+        status, body = await asyncio.to_thread(
+            call, socket_path, "POST", "/snapshot/pause"
+        )
+
+    assert status == 500
+    assert b"not an awaitable" in body
+
+
+@unix_only
+async def test_async_hold_capture_holds_ready(socket_path: str) -> None:
+    async def noop() -> None:
+        pass
+
+    async with snapshot.AsyncHookServer(
+        pause=noop, resume=noop, hold_capture=True
+    ) as hooks:
+        with pytest.raises(TimeoutError):
+            await asyncio.to_thread(
+                call, socket_path, "GET", "/snapshot/ready", timeout_sec=0.3
+            )
+        hooks.ready_for_capture()
+        status, _ = await asyncio.to_thread(call, socket_path, "GET", "/snapshot/ready")
 
     assert status == 204
-    assert loops == [asyncio.get_running_loop()]
 
 
 @unix_only
-def test_async_hooks_registered_outside_a_loop_run_on_the_sdk_thread(
-    socket_path: str,
-) -> None:
-    threads = []
-
-    async def pause() -> None:
-        threads.append(threading.current_thread().name)
-
+def test_a_second_server_on_the_socket_fails(socket_path: str) -> None:
     recorder = Recorder()
-    snapshot.register(pause=pause, resume=recorder.resume)
-
-    assert call(socket_path, "POST", "/snapshot/pause")[0] == 204
-    assert threads == ["baseten-bdn-snapshot"]
-
-
-@unix_only
-def test_a_second_register_fails(socket_path: str) -> None:
-    recorder = Recorder()
-    snapshot.register(pause=recorder.pause, resume=recorder.resume)
-    with pytest.raises(snapshot.SnapshotError, match="already called"):
-        snapshot.register(pause=recorder.pause, resume=recorder.resume)
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        second = snapshot.HookServer(pause=recorder.pause, resume=recorder.resume)
+        with pytest.raises(snapshot.SnapshotError, match="already served"):
+            second.start()
+        assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
 
 
 @unix_only
 def test_a_socket_another_process_serves_is_left_alone(socket_path: str) -> None:
     recorder = Recorder()
+    hooks = snapshot.HookServer(pause=recorder.pause, resume=recorder.resume)
     with unix_socket() as listener:
         listener.bind(socket_path)
         listener.listen()
-        with pytest.raises(snapshot.SnapshotError, match="served by another process"):
-            snapshot.register(pause=recorder.pause, resume=recorder.resume)
+        with pytest.raises(snapshot.SnapshotError, match="already served"):
+            hooks.start()
         assert os.path.exists(socket_path)
 
 
@@ -253,24 +292,51 @@ def test_a_socket_file_left_by_an_exited_process_is_replaced(socket_path: str) -
     with unix_socket() as stale:
         stale.bind(socket_path)
     recorder = Recorder()
-    snapshot.register(pause=recorder.pause, resume=recorder.resume)
-
-    assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
 
 
 @unix_only
 def test_hold_capture_holds_ready_until_ready_for_capture(socket_path: str) -> None:
     recorder = Recorder()
-    registration = snapshot.register(
+    with snapshot.HookServer(
+        pause=recorder.pause, resume=recorder.resume, hold_capture=True
+    ) as hooks:
+        # A ready request that gives up leaves the barrier in place.
+        with pytest.raises(TimeoutError):
+            call(socket_path, "GET", "/snapshot/ready", timeout_sec=0.3)
+        hooks.ready_for_capture()
+
+        assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
+
+
+@unix_only
+def test_close_ends_a_waiting_ready_request_and_removes_the_socket(
+    socket_path: str,
+) -> None:
+    recorder = Recorder()
+    hooks = snapshot.HookServer(
         pause=recorder.pause, resume=recorder.resume, hold_capture=True
     )
+    hooks.start()
+    errors: list[BaseException] = []
 
-    # A ready request that gives up leaves the barrier in place.
-    with pytest.raises(TimeoutError):
-        call(socket_path, "GET", "/snapshot/ready", timeout_sec=0.3)
-    registration.ready_for_capture()
+    def ready() -> None:
+        try:
+            call(socket_path, "GET", "/snapshot/ready", timeout_sec=10)
+        except OSError as error:
+            errors.append(error)
 
-    assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
+    waiter = threading.Thread(target=ready)
+    waiter.start()
+    time.sleep(0.2)
+    hooks.close()
+    waiter.join(5)
+
+    assert [type(error) for error in errors] == [ConnectionResetError]
+    assert not os.path.exists(socket_path)
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
 
 
 @unix_only
@@ -296,13 +362,12 @@ def test_ready_waits_for_the_startup_target(
             f"http://127.0.0.1:{server.server_port}/v1/models/model",
         )
         recorder = Recorder()
-        snapshot.register(pause=recorder.pause, resume=recorder.resume)
+        with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+            with pytest.raises(TimeoutError):
+                call(socket_path, "GET", "/snapshot/ready", timeout_sec=0.6)
+            healthy.set()
 
-        with pytest.raises(TimeoutError):
-            call(socket_path, "GET", "/snapshot/ready", timeout_sec=0.6)
-        healthy.set()
-
-        assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
+            assert call(socket_path, "GET", "/snapshot/ready")[0] == 204
     finally:
         server.shutdown()
         server.server_close()
@@ -311,6 +376,15 @@ def test_ready_waits_for_the_startup_target(
 @unix_only
 def test_an_unknown_route_is_not_found(socket_path: str) -> None:
     recorder = Recorder()
-    snapshot.register(pause=recorder.pause, resume=recorder.resume)
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        assert call(socket_path, "POST", "/snapshot/ready")[0] == 404
 
-    assert call(socket_path, "POST", "/snapshot/ready")[0] == 404
+
+@unix_only
+def test_a_malformed_request_is_refused(socket_path: str) -> None:
+    recorder = Recorder()
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        status, _ = send(socket_path, b"NOT HTTP AT ALL\r\n\r\n")
+
+    assert status == 400
+    assert recorder.calls == []

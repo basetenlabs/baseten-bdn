@@ -1,4 +1,4 @@
-"""The hook server that Baseten's snapshot supervisor calls.
+"""The hook socket that Baseten's snapshot supervisor calls.
 
 Wire contract (HTTP/1.1 over the Unix socket ``SNAPSHOT_SERVER_SOCKET``, one
 request per connection; the supervisor sends ``Connection: close`` and keeps no
@@ -30,6 +30,8 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
+import h11
+
 logger = logging.getLogger("baseten.bdn.snapshot")
 
 T = TypeVar("T")
@@ -44,17 +46,18 @@ STARTUP_TARGET_POLL_SEC = 0.25
 STARTUP_TARGET_TIMEOUT_SEC = 9.0
 # A request line and headers from the supervisor are a few hundred bytes.
 MAX_HEADER_BYTES = 16 * 1024
+READ_CHUNK_BYTES = 4096
 # sun_path holds 108 bytes on Linux, including the terminating NUL.
 MAX_SOCKET_PATH_BYTES = 107
 PROBE_TIMEOUT_SEC = 1.0
 _WINDOWS_UNSUPPORTED = "the snapshot hooks need a Unix socket, so Linux or macOS"
 
 _REASONS = {
-    200: "OK",
-    204: "No Content",
-    400: "Bad Request",
-    404: "Not Found",
-    500: "Internal Server Error",
+    200: b"OK",
+    204: b"No Content",
+    400: b"Bad Request",
+    404: b"Not Found",
+    500: b"Internal Server Error",
 }
 
 Phase = dict[str, Any]
@@ -140,104 +143,161 @@ def _healthy(url: urllib.parse.SplitResult) -> bool:
         connection.close()
 
 
-class HookServer:
-    def __init__(self, routes: Mapping[tuple[str, str], Route]) -> None:
-        self._routes = dict(routes)
+class Listener:
+    """A bound hook socket and the requests it is answering."""
 
-    async def start(self, socket_path: str) -> asyncio.Server:
-        if sys.platform == "win32":
-            raise SnapshotError(_WINDOWS_UNSUPPORTED)
-        if len(os.fsencode(socket_path)) > MAX_SOCKET_PATH_BYTES:
-            raise SnapshotError(
-                f"{socket_path} is longer than {MAX_SOCKET_PATH_BYTES} bytes, "
-                "the limit of a Unix socket path"
-            )
-        if await _accepts_connections(socket_path):
-            raise SnapshotError(
-                f"{socket_path} is served by another process: only one process "
-                "in the container may call register()"
-            )
-        # A socket file nobody listens on was left by a process that exited.
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(socket_path)
-        return await asyncio.start_unix_server(
-            self._handle, socket_path, limit=MAX_HEADER_BYTES
-        )
-
-    async def _handle(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    def __init__(
+        self, server: asyncio.Server, socket_path: str, requests: set[asyncio.Task]
     ) -> None:
-        try:
-            status, body = await self._answer(reader)
-            head = f"HTTP/1.1 {status} {_REASONS[status]}\r\nConnection: close\r\n"
-            payload = b""
-            if status != 204:
-                if isinstance(body, dict):
-                    payload, content_type = (
-                        json.dumps(body).encode(),
-                        "application/json",
-                    )
-                else:
-                    payload, content_type = body.encode(), "text/plain; charset=utf-8"
-                head += f"Content-Type: {content_type}\r\nContent-Length: {len(payload)}\r\n"
-            writer.write(head.encode() + b"\r\n" + payload)
-            await writer.drain()
-        except (ConnectionError, asyncio.IncompleteReadError):
-            # The supervisor gave up on this request; a state change stands.
-            pass
-        finally:
-            writer.close()
+        self._server = server
+        self._socket_path = socket_path
+        self._requests = requests
 
-    async def _answer(
-        self, reader: asyncio.StreamReader
-    ) -> tuple[int, str | dict[str, Any]]:
-        try:
-            request_line = (await reader.readline()).decode("latin-1").split()
-            length = 0
-            wants_json = False
-            while True:
-                line = await reader.readline()
-                if line in (b"\r\n", b"\n", b""):
-                    break
-                name, _, value = line.decode("latin-1").partition(":")
-                name = name.strip().lower()
-                if name == "content-length":
-                    length = int(value)
-                elif name == "accept":
-                    wants_json = "application/json" in value.lower()
-            if length:
-                await reader.readexactly(length)
-        except ValueError:
-            return 400, "malformed request"
-        if len(request_line) != 3:
-            return 400, "malformed request"
-        method, path, _ = request_line
-        route = self._routes.get((method, path))
-        if route is None:
-            return 404, "not found"
-        logger.info("%s %s started", method, path)
-        started = time.monotonic()
-        phases: list[Phase] | None = (
-            [] if wants_json and (method, path) != READY else None
+    async def close(self) -> None:
+        """Stops accepting, ends the requests in progress, such as a ready
+        request still waiting, and removes the socket file."""
+        self._server.close()
+        for request in list(self._requests):
+            request.cancel()
+        await asyncio.gather(*self._requests, return_exceptions=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self._socket_path)
+
+
+async def listen(socket_path: str, routes: Mapping[tuple[str, str], Route]) -> Listener:
+    if sys.platform == "win32":
+        raise SnapshotError(_WINDOWS_UNSUPPORTED)
+    if len(os.fsencode(socket_path)) > MAX_SOCKET_PATH_BYTES:
+        raise SnapshotError(
+            f"{socket_path} is longer than {MAX_SOCKET_PATH_BYTES} bytes, "
+            "the limit of a Unix socket path"
         )
-        token = _phases.set(phases)
+    if await _accepts_connections(socket_path):
+        raise SnapshotError(
+            f"{socket_path} is already served: a container runs one hook server, "
+            "and its pause and resume cover every process in the container"
+        )
+    # A socket file nobody listens on was left by a process that exited.
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(socket_path)
+    requests: set[asyncio.Task] = set()
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        request = asyncio.current_task()
+        if request is None:
+            raise SnapshotError("a hook request runs outside an asyncio task")
+        requests.add(request)
         try:
-            await route()
-        except Exception as error:
-            logger.exception("%s %s failed", method, path)
-            if phases is not None:
-                return 500, {"error": str(error), "phases": phases}
-            return 500, str(error)
+            await _serve(reader, writer, routes)
         finally:
-            _phases.reset(token)
-        logger.info("%s %s done in %.2fs", method, path, time.monotonic() - started)
+            requests.discard(request)
+
+    server = await asyncio.start_unix_server(handle, socket_path)
+    return Listener(server, socket_path, requests)
+
+
+async def _serve(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    routes: Mapping[tuple[str, str], Route],
+) -> None:
+    connection = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEADER_BYTES)
+    try:
+        try:
+            request = await _read_request(reader, connection)
+        except h11.RemoteProtocolError:
+            if connection.our_state not in (h11.IDLE, h11.SEND_RESPONSE):
+                return
+            status, body = 400, "malformed request"
+        else:
+            if request is None:
+                return
+            status, body = await _answer(request, routes)
+        writer.write(_response(connection, status, body))
+        await writer.drain()
+    except ConnectionError:
+        # The supervisor gave up on this request; a state change stands.
+        pass
+    finally:
+        writer.close()
+
+
+async def _read_request(
+    reader: asyncio.StreamReader, connection: h11.Connection
+) -> h11.Request | None:
+    """The request, once its body has arrived, or None when the client closed
+    before sending one. The body is read and ignored."""
+    request = None
+    while True:
+        event = connection.next_event()
+        if event is h11.NEED_DATA:
+            connection.receive_data(await reader.read(READ_CHUNK_BYTES))
+        elif isinstance(event, h11.Request):
+            request = event
+        elif isinstance(event, h11.EndOfMessage):
+            return request
+        elif isinstance(event, h11.ConnectionClosed):
+            return None
+
+
+def _response(
+    connection: h11.Connection, status: int, body: str | dict[str, Any]
+) -> bytes:
+    headers = [("connection", "close")]
+    payload = b""
+    if status != 204:
+        if isinstance(body, dict):
+            payload, content_type = json.dumps(body).encode(), "application/json"
+        else:
+            payload, content_type = body.encode(), "text/plain; charset=utf-8"
+        headers += [
+            ("content-type", content_type),
+            ("content-length", str(len(payload))),
+        ]
+    events: list[h11.Response | h11.Data | h11.EndOfMessage] = [
+        h11.Response(status_code=status, headers=headers, reason=_REASONS[status])
+    ]
+    if payload:
+        events.append(h11.Data(data=payload))
+    events.append(h11.EndOfMessage())
+    return b"".join(connection.send(event) or b"" for event in events)
+
+
+async def _answer(
+    request: h11.Request, routes: Mapping[tuple[str, str], Route]
+) -> tuple[int, str | dict[str, Any]]:
+    method = request.method.decode("ascii", "replace")
+    path = request.target.decode("ascii", "replace")
+    route = routes.get((method, path))
+    if route is None:
+        return 404, "not found"
+    wants_json = any(
+        name == b"accept" and b"application/json" in value.lower()
+        for name, value in request.headers
+    )
+    logger.info("%s %s started", method, path)
+    started = time.monotonic()
+    phases: list[Phase] | None = [] if wants_json and (method, path) != READY else None
+    token = _phases.set(phases)
+    try:
+        await route()
+    except Exception as error:
+        logger.exception("%s %s failed", method, path)
         if phases is not None:
-            return 200, {"phases": phases}
-        return 204, ""
+            return 500, {"error": str(error), "phases": phases}
+        return 500, str(error)
+    finally:
+        _phases.reset(token)
+    logger.info("%s %s done in %.2fs", method, path, time.monotonic() - started)
+    if phases is not None:
+        return 200, {"phases": phases}
+    return 204, ""
 
 
 async def _accepts_connections(path: str) -> bool:
-    """Whether a live process listens on the Unix socket ``path``. A connect
+    """Whether a live server listens on the Unix socket ``path``. A connect
     still pending after PROBE_TIMEOUT_SEC counts: only a live listener with a
     full backlog leaves one pending."""
     if sys.platform == "win32":

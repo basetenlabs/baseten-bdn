@@ -116,6 +116,7 @@ dependencies = [
     { name = "baseten" },
     { name = "blake3" },
     { name = "certifi" },
+    { name = "h11" },
     { name = "httpx" },
     { name = "pydantic" },
 ]
@@ -135,6 +136,7 @@ requires-dist = [
     { name = "baseten", specifier = ">=0.11,<0.12" },
     { name = "blake3", specifier = ">=1.0.9" },
     { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "h11", specifier = ">=0.16" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2.0" },
 ]
