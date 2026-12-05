@@ -192,6 +192,7 @@ class VolumeClient:
         )
         self._tokens: dict[tuple[str, str], CreateVolumeTokenResponse] = {}
         self._tokens_lock = threading.Lock()
+        self._mint_lock = threading.Lock()
 
     @property
     def options(self) -> VolumeClientOptions:
@@ -342,11 +343,17 @@ class VolumeClient:
 
     def _token(self, ref: VolumeRef) -> CreateVolumeTokenResponse:
         key = _token_key(ref)
-        namespace, volume = key
-        with self._tokens_lock:
-            cached = self._tokens.get(key)
-            if cached is not None and cached.expires_at - _now() > _EXPIRY_MARGIN:
+        cached = self._cached_token(key)
+        if cached is not None:
+            return cached
+
+        # Keep credential lookups and mint retries serialized, while letting
+        # callers with usable cached tokens proceed during a mint.
+        with self._mint_lock:
+            cached = self._cached_token(key)
+            if cached is not None:
                 return cached
+            namespace, volume = key
             request = CreateVolumeTokenRequest(
                 scopes=["PULL"],
                 namespaces=[namespace],
@@ -368,8 +375,16 @@ class VolumeClient:
                 # token on the next request, so one more mint can succeed. An API
                 # key would be refused again.
                 token = self._with_retry("Baseten API", mint)
-            self._tokens[key] = token
+            with self._tokens_lock:
+                self._tokens[key] = token
             return token
+
+    def _cached_token(self, key: tuple[str, str]) -> CreateVolumeTokenResponse | None:
+        with self._tokens_lock:
+            cached = self._tokens.get(key)
+            if cached is not None and cached.expires_at - _now() > _EXPIRY_MARGIN:
+                return cached
+        return None
 
     def _bdn_endpoint(self, token: CreateVolumeTokenResponse) -> str:
         endpoint = self._options.bdn_endpoint_override or token.bdn_endpoint
