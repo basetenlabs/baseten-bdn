@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
-from baseten.client import ManagementClient
+from baseten.client import Credentials, ManagementClient
 
 from baseten.bdn.volumes import VolumeClient
 from baseten.bdn.volumes._s3 import digest_of, zstd
@@ -190,6 +190,14 @@ def s3_error(code: str) -> str:
     return f"<?xml version='1.0'?><Error><Code>{code}</Code><Message>{code}</Message></Error>"
 
 
+def _refused_access_token() -> httpx.Response:
+    return httpx.Response(
+        401,
+        headers={"WWW-Authenticate": 'Bearer realm="baseten", error="invalid_token"'},
+        json={"code": "UNAUTHENTICATED", "message": "token refused"},
+    )
+
+
 @dataclass
 class FakeServices:
     """Token endpoint, cannery resolve, and S3, all behind one MockTransport."""
@@ -202,6 +210,12 @@ class FakeServices:
     """Status codes to answer resolve with before answering normally."""
     token_error: tuple[int, Any] | None = None
     token_failures: list[int] = field(default_factory=list)
+    token_refusals: int = 0
+    """Mints to refuse as Baseten refuses an access token, before answering normally."""
+    mints_per_access_token: int | None = None
+    """Mints each Baseten access token is good for before it is refused, as Baseten
+    refuses a WIF token that is close to expiry."""
+    mints_by_access_token: dict[str, int] = field(default_factory=dict)
     bdn_endpoint: str | None = f"https://{BDN_HOST}"
     s3_failures: dict[str, list[tuple[int, str]]] = field(default_factory=dict)
     """Per-key (status, body) answers to give before serving the object."""
@@ -220,6 +234,15 @@ class FakeServices:
         return httpx.Response(500, text=f"unexpected host {host}")
 
     def _token(self, request: httpx.Request) -> httpx.Response:
+        if self.token_refusals:
+            self.token_refusals -= 1
+            return _refused_access_token()
+        if self.mints_per_access_token is not None:
+            access_token = request.headers["authorization"]
+            mints = self.mints_by_access_token.get(access_token, 0) + 1
+            self.mints_by_access_token[access_token] = mints
+            if mints > self.mints_per_access_token:
+                return _refused_access_token()
         if self.token_failures:
             return httpx.Response(self.token_failures.pop(0), text="upstream hiccup")
         if self.token_error is not None:
@@ -233,6 +256,7 @@ class FakeServices:
                 "scopes": ["PULL"],
                 "namespaces": [NAMESPACE],
                 "volumes": [VOLUME],
+                "hosting": "BASETEN_CLOUD",
                 "bdn_endpoint": self.bdn_endpoint,
             },
         )
@@ -299,17 +323,25 @@ class FakeServices:
     def http_client(self) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(self.handle))
 
-    def management_client(self) -> ManagementClient:
+    def management_client(
+        self, credentials: Credentials | None = None
+    ) -> ManagementClient:
         # The generated client posts relative paths, so its own httpx client
-        # carries the base URL and the bearer header, as ManagementClient
-        # would set them for a client it builds itself.
+        # carries the base URL and, for an API key, the bearer header, as
+        # ManagementClient would set them for a client it builds itself.
+        # Credentials set the header on each request instead.
         return ManagementClient(
-            api_key=API_KEY,
+            api_key=None if credentials is not None else API_KEY,
+            credentials=credentials,
             base_url_override=f"https://{API_HOST}",
             http_client_override=httpx.Client(
                 transport=httpx.MockTransport(self.handle),
                 base_url=f"https://{API_HOST}",
-                headers={"Authorization": f"Bearer {API_KEY}"},
+                headers=(
+                    {}
+                    if credentials is not None
+                    else {"Authorization": f"Bearer {API_KEY}"}
+                ),
             ),
         )
 

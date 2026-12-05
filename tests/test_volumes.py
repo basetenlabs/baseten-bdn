@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+from baseten.client import AccessToken, AccessTokenOptions
 
 from baseten.bdn.volumes import (
     VolumeAPIError,
@@ -35,6 +36,7 @@ from baseten.bdn.volumes import (
 from baseten.bdn.volumes._cannery import OriginCredentials
 from baseten.bdn.volumes._materialize import ByteBudget
 from tests.volume_fixtures import (
+    API_HOST,
     API_KEY,
     CANNERY_TOKEN,
     CHUNK,
@@ -826,6 +828,133 @@ def test_expired_token_is_minted_again() -> None:
     assert len(services.token_requests()) == 2
 
 
+class _CountingCredentials:
+    """Returns a new short-lived Baseten token on every call."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def access_token(self, options: AccessTokenOptions) -> AccessToken:
+        self.calls += 1
+        return AccessToken(
+            token=f"baseten-token-{self.calls}",
+            expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=10),
+        )
+
+
+def test_credentials_mint_each_volume_token_with_a_new_baseten_token() -> None:
+    services = FakeServices(build_volume({}), token_expires_in=dt.timedelta(minutes=4))
+    volumes = VolumeClient(
+        base_url_override=f"https://{API_HOST}",
+        http_client_override=services.http_client(),
+        management_client_override=services.management_client(_CountingCredentials()),
+    )
+    volumes.fetch_manifest(REF)
+    volumes.fetch_manifest(REF)
+    assert [
+        request.headers["authorization"] for request in services.token_requests()
+    ] == ["Bearer baseten-token-1", "Bearer baseten-token-2"]
+
+
+class _ReplacingCredentials:
+    """Keeps one Baseten token until it is refused, then returns a new one."""
+
+    def __init__(self) -> None:
+        self.generation = 1
+
+    def access_token(self, options: AccessTokenOptions) -> AccessToken:
+        if options.refused_token == self._current():
+            self.generation += 1
+        return AccessToken(
+            token=self._current(),
+            expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=10),
+        )
+
+    def _current(self) -> str:
+        return f"baseten-token-{self.generation}"
+
+
+def test_a_refused_access_token_is_replaced_and_the_mint_retried_once() -> None:
+    services = FakeServices(build_volume({}), token_refusals=1)
+    volumes = VolumeClient(
+        base_url_override=f"https://{API_HOST}",
+        http_client_override=services.http_client(),
+        management_client_override=services.management_client(_ReplacingCredentials()),
+    )
+    volumes.fetch_manifest(REF)
+    assert [
+        request.headers["authorization"] for request in services.token_requests()
+    ] == ["Bearer baseten-token-1", "Bearer baseten-token-2"]
+
+
+def test_a_mint_refused_twice_fails() -> None:
+    services = FakeServices(build_volume({}), token_refusals=3)
+    volumes = VolumeClient(
+        base_url_override=f"https://{API_HOST}",
+        http_client_override=services.http_client(),
+        management_client_override=services.management_client(_ReplacingCredentials()),
+    )
+    with pytest.raises(VolumeAPIError) as raised:
+        volumes.fetch_manifest(REF)
+    assert (raised.value.service, raised.value.status_code) == ("Baseten API", 401)
+    assert len(services.token_requests()) == 2
+
+
+def test_a_mint_refused_for_an_api_key_is_not_retried() -> None:
+    services = FakeServices(build_volume({}), token_refusals=1)
+    with pytest.raises(VolumeAPIError) as raised:
+        services.client().fetch_manifest(REF)
+    assert (raised.value.service, raised.value.status_code) == ("Baseten API", 401)
+    assert len(services.token_requests()) == 1
+
+
+@posix_only
+def test_a_pull_outlives_each_baseten_access_token(tmp_path: Path) -> None:
+    # Origin credentials and volume tokens are near expiry, so every object read
+    # resolves and mints again, and each access token is refused after one mint.
+    services = FakeServices(
+        build_volume(sample_tree()),
+        token_expires_in=dt.timedelta(minutes=4),
+        credentials_expire_in=dt.timedelta(minutes=1),
+        mints_per_access_token=1,
+    )
+    volumes = VolumeClient(
+        base_url_override=f"https://{API_HOST}",
+        http_client_override=services.http_client(),
+        management_client_override=services.management_client(_ReplacingCredentials()),
+        max_concurrency=1,
+    )
+
+    volumes.pull(REF, tmp_path / "out")
+
+    assert_sample_tree(tmp_path / "out")
+    assert len(services.mints_by_access_token) > 2
+
+
+def test_default_client_sends_the_given_credentials() -> None:
+    credentials = _CountingCredentials()
+    volumes = VolumeClient(credentials=credentials)
+    try:
+        assert volumes.management_client.options.credentials is credentials
+        assert volumes.options.api_key is None
+    finally:
+        volumes.close()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({}, "one of api_key or credentials"),
+        ({"api_key": "k", "credentials": _CountingCredentials()}, "mutually exclusive"),
+    ],
+)
+def test_client_takes_exactly_one_of_api_key_and_credentials(
+    kwargs: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        VolumeClient(**kwargs)
+
+
 def test_token_mint_retries_transient_errors_and_reports_rejections() -> None:
     flaky = FakeServices(build_volume({}), token_failures=[503, 502])
     flaky.client().fetch_manifest(REF)
@@ -961,6 +1090,25 @@ def test_transient_resolve_errors_are_retried() -> None:
     services = FakeServices(build_volume({}), resolve_failures=[503, 502])
     assert services.client().fetch_manifest(REF).version_ref == pinned(services)
     assert len(services.resolve_requests()) == 3
+
+
+def test_a_volume_token_cannery_refuses_is_minted_again_once() -> None:
+    services = FakeServices(build_volume({}), resolve_failures=[401])
+    assert services.client().fetch_manifest(REF).version_ref == pinned(services)
+    assert len(services.token_requests()) == 2
+    assert len(services.resolve_requests()) == 2
+
+
+def test_a_volume_token_cannery_refuses_is_not_used_again() -> None:
+    services = FakeServices(build_volume({}), resolve_failures=[401, 401])
+    volumes = services.client()
+    with pytest.raises(VolumeAPIError) as raised:
+        volumes.fetch_manifest(REF)
+    assert (raised.value.service, raised.value.status_code) == ("cannery", 401)
+    assert len(services.token_requests()) == 2
+
+    volumes.fetch_manifest(REF)
+    assert len(services.token_requests()) == 3
 
 
 def test_cannery_errors_carry_the_reason() -> None:

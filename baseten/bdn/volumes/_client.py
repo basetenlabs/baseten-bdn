@@ -26,12 +26,11 @@ from pathlib import Path
 from typing import Self, TypeVar
 
 import httpx
-from baseten.client import ManagementClient
+from baseten.client import Credentials, ManagementClient
 from baseten.client.managementapi import (
     CreateVolumeTokenRequest,
     CreateVolumeTokenResponse,
     ResponseError,
-    VolumeTokenScope,
 )
 
 from baseten.bdn._useragent import user_agent
@@ -78,7 +77,9 @@ _CONNECT_TIMEOUT_SEC = 10.0
 class VolumeClientOptions:
     """Options for :class:`VolumeClient`."""
 
-    api_key: str
+    api_key: str | None = None
+    """Baseten API key."""
+
     base_url_override: str | None = None
     """Baseten API base URL; ``None`` means the public API."""
 
@@ -94,8 +95,11 @@ class VolumeClientOptions:
     request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC
     """Read bound on one HTTP request to cannery or the origin bucket."""
 
+    credentials: Credentials | None = None
+    """Supplies short-lived Baseten tokens in place of ``api_key``."""
+
     def __post_init__(self) -> None:
-        if not self.api_key:
+        if self.api_key == "":
             raise ValueError("api_key must not be empty")
         if self.max_concurrency <= 0:
             raise ValueError("max_concurrency must be positive")
@@ -111,7 +115,7 @@ class VolumeClientOptions:
 
 
 class VolumeClient:
-    """Synchronous client for reading BDN volumes from anywhere with a Baseten API key.
+    """Synchronous client for reading BDN volumes from anywhere with Baseten credentials.
 
     Usable as a context manager; exiting closes the HTTP clients this object owns.
     """
@@ -119,7 +123,8 @@ class VolumeClient:
     def __init__(
         self,
         *,
-        api_key: str,
+        api_key: str | None = None,
+        credentials: Credentials | None = None,
         base_url_override: str | None = None,
         bdn_endpoint_override: str | None = None,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
@@ -133,6 +138,11 @@ class VolumeClient:
 
         Args:
             api_key: Baseten API key; used only to mint cannery tokens.
+            credentials: Supplies short-lived Baseten tokens in place of
+                ``api_key``, such as baseten-python's
+                ``WorkloadIdentityCredentials``. A token is fetched for every
+                mint. Exactly one of ``api_key`` and ``credentials`` is
+                required, unless ``management_client_override`` is given.
             base_url_override: Baseten API base URL.
             bdn_endpoint_override: Cannery base URL, when not the one the
                 token response names.
@@ -156,6 +166,7 @@ class VolumeClient:
             max_concurrency=max_concurrency,
             max_bytes_in_flight=max_bytes_in_flight,
             request_timeout_sec=request_timeout_sec,
+            credentials=credentials,
         )
         self._timeout = httpx.Timeout(request_timeout_sec, connect=_CONNECT_TIMEOUT_SEC)
         self._owns_http_client = http_client_override is None
@@ -166,7 +177,11 @@ class VolumeClient:
         )
         self._owns_management_client = management_client_override is None
         self._management_client = (
-            ManagementClient(api_key=api_key, base_url_override=base_url_override)
+            ManagementClient(
+                api_key=api_key,
+                credentials=credentials,
+                base_url_override=base_url_override,
+            )
             if management_client_override is None
             else management_client_override
         )
@@ -326,22 +341,33 @@ class VolumeClient:
         self.close()
 
     def _token(self, ref: VolumeRef) -> CreateVolumeTokenResponse:
-        if ref.volume is None:
-            raise VolumeRefError(f"ref {ref} names no volume to mint a token for")
-        key = (ref.namespace, ref.volume)
+        key = _token_key(ref)
+        namespace, volume = key
         with self._tokens_lock:
             cached = self._tokens.get(key)
             if cached is not None and cached.expires_at - _now() > _EXPIRY_MARGIN:
                 return cached
             request = CreateVolumeTokenRequest(
-                scopes=[VolumeTokenScope.PULL],
-                namespaces=[ref.namespace],
-                volumes=[ref.volume],
+                scopes=["PULL"],
+                namespaces=[namespace],
+                volumes=[volume],
             )
-            token = self._with_retry(
-                "Baseten API",
-                lambda: self._management_client.api.post_volumes_token(request=request),
-            )
+
+            def mint() -> CreateVolumeTokenResponse:
+                return self._management_client.api.post_volumes_token(request=request)
+
+            try:
+                token = self._with_retry("Baseten API", mint)
+            except VolumeAPIError as error:
+                if (
+                    error.status_code != 401
+                    or self._management_client.options.credentials is None
+                ):
+                    raise
+                # Baseten refused the access token. Credentials replace a refused
+                # token on the next request, so one more mint can succeed. An API
+                # key would be refused again.
+                token = self._with_retry("Baseten API", mint)
             self._tokens[key] = token
             return token
 
@@ -353,9 +379,26 @@ class VolumeClient:
             )
         return endpoint.rstrip("/")
 
+    def _drop_token(self, ref: VolumeRef, token: CreateVolumeTokenResponse) -> None:
+        key = _token_key(ref)
+        with self._tokens_lock:
+            # Another thread may already have replaced it with a newer token.
+            if self._tokens.get(key) is token:
+                del self._tokens[key]
+
     def _resolve(self, ref: VolumeRef) -> ResolveResponse:
         token = self._token(ref)
+        try:
+            return self._post_resolve(ref, token)
+        except VolumeAPIError as error:
+            if error.status_code != 401:
+                raise
+        # Cannery refused the volume token and it was dropped, so this mints a new one.
+        return self._post_resolve(ref, self._token(ref))
 
+    def _post_resolve(
+        self, ref: VolumeRef, token: CreateVolumeTokenResponse
+    ) -> ResolveResponse:
         def post() -> httpx.Response:
             response = self._http_client.post(
                 f"{self._bdn_endpoint(token)}{_RESOLVE_PATH}",
@@ -376,6 +419,10 @@ class VolumeClient:
             # The last attempt's retryable status; report it through the
             # cannery envelope translation like any other rejection.
             raise VolumeAPIError("cannery", error.status_code, error.message) from None
+        if response.status_code == 401:
+            # Later resolves would otherwise present the refused token until it
+            # nears expiry.
+            self._drop_token(ref, token)
         _cannery.raise_for_cannery_error(response)
         return _cannery.parse_json(ResolveResponse, response, "resolve")
 
@@ -571,6 +618,12 @@ class _Materializer:
 
     def _key(self, relative_key: str) -> str:
         return _object_key(self._org_id, self._namespace, relative_key)
+
+
+def _token_key(ref: VolumeRef) -> tuple[str, str]:
+    if ref.volume is None:
+        raise VolumeRefError(f"ref {ref} names no volume to mint a token for")
+    return ref.namespace, ref.volume
 
 
 def _volume_or_point(ref: str | VolumeRef) -> VolumeRef:
