@@ -25,6 +25,7 @@ from baseten.bdn.volumes._errors import (
     VolumeIntegrityError,
     VolumeProtocolError,
     VolumeStorageError,
+    VolumeUnsupportedError,
 )
 
 # The stdlib module exists from 3.14; the backport carries the same API below that.
@@ -133,19 +134,53 @@ def digest_of(data: bytes) -> str:
     return "b3:" + blake3.blake3(data).hexdigest()
 
 
-def decode_object(
-    body: bytes, content_type: str | None, *, expected_kind: str, expected_digest: str
-) -> bytes:
-    """Decompress per Content-Type and verify the BLAKE3 digest of the result."""
+def content_version(content_type: str | None, *, expected_kind: str) -> str:
+    """The ``vN`` suffix of a ``<kind>.vN[+encoding]`` Content-Type."""
+    kind, _ = _split_content_type(content_type)
+    name, _, version = kind.rpartition(".")
+    if name != expected_kind:
+        raise VolumeProtocolError(
+            f"expected a {expected_kind} object, got Content-Type {content_type!r}"
+        )
+    return version
+
+
+def _split_content_type(content_type: str | None) -> tuple[str, str]:
     if not content_type or not content_type.startswith(_CONTENT_TYPE_PREFIX):
         raise VolumeProtocolError(
             f"object has an unknown Content-Type {content_type!r}"
         )
     kind, _, encoding = content_type[len(_CONTENT_TYPE_PREFIX) :].partition("+")
-    if kind != f"{expected_kind}.v1":
+    return kind, encoding
+
+
+def decode_object(
+    body: bytes,
+    content_type: str | None,
+    *,
+    expected_kind: str,
+    expected_digest: str,
+    versions: tuple[str, ...] = ("v1",),
+) -> bytes:
+    """Decompress per Content-Type and verify the BLAKE3 digest of the result.
+
+    A Content-Type of another kind is a protocol error. A version this reader
+    does not accept is unsupported when it is newer than the newest accepted
+    one, and a protocol error otherwise.
+    """
+    version = content_version(content_type, expected_kind=expected_kind)
+    if version not in versions:
+        newest = max(int(v[1:]) for v in versions)
+        if re.fullmatch(r"v\d+", version) and int(version[1:]) > newest:
+            raise VolumeUnsupportedError(
+                f"{expected_kind} object version {version} is newer than this SDK "
+                f"reads ({', '.join(versions)}); upgrade the SDK"
+            )
         raise VolumeProtocolError(
-            f"expected a {expected_kind} object, got Content-Type {content_type!r}"
+            f"{expected_kind} object has Content-Type {content_type!r}, "
+            f"expected version {' or '.join(versions)}"
         )
+    _, encoding = _split_content_type(content_type)
     if encoding == "":
         data = body
     elif encoding == "zstd":

@@ -10,6 +10,7 @@ expects is minted through the Baseten API, which baseten-python wraps.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import TypeVar
 
@@ -126,3 +127,11 @@ def parse_json(model: type[_ModelT], response: httpx.Response, what: str) -> _Mo
 
 def connection_error(service: str, error: Exception) -> VolumeConnectionError:
     return VolumeConnectionError(f"could not reach {service}: {error}")
+
+
+def relative_key(digest: str) -> str:
+    """Where an object lives under the namespace prefix, derived from its digest."""
+    if not re.fullmatch(DIGEST_PATTERN, digest):
+        raise VolumeProtocolError(f"{digest!r} is not a b3 digest")
+    hex_digest = digest.removeprefix("b3:")
+    return f"objects/b3/{hex_digest[0:2]}/{hex_digest[2:4]}/{hex_digest}"

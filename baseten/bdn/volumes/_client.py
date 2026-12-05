@@ -36,12 +36,17 @@ from baseten.client.managementapi import (
 
 from baseten.bdn._useragent import user_agent
 from baseten.bdn.volumes import _cannery, _manifest, _materialize, _s3
-from baseten.bdn.volumes._cannery import OriginCredentials, ResolveResponse
+from baseten.bdn.volumes._cannery import (
+    OriginCredentials,
+    ResolveResponse,
+    relative_key,
+)
 from baseten.bdn.volumes._errors import (
     VolumeAPIError,
     VolumeConnectionError,
     VolumeDestinationError,
     VolumeIntegrityError,
+    VolumeProtocolError,
     VolumeRefError,
     VolumeUnsupportedError,
 )
@@ -418,8 +423,16 @@ class VolumeClient:
             content_type,
             expected_kind="manifest",
             expected_digest=resolved.origin_digest,
+            versions=_manifest.MANIFEST_SCHEMAS,
         )
-        return _manifest.parse_manifest(data)
+        manifest = _manifest.parse_manifest(data)
+        version = _s3.content_version(content_type, expected_kind="manifest")
+        if manifest.header.manifest_schema != version:
+            raise VolumeProtocolError(
+                f"manifest header says schema {manifest.header.manifest_schema}, "
+                f"its Content-Type says {version}"
+            )
+        return manifest
 
 
 class _CredentialSource:
@@ -541,13 +554,58 @@ class _Materializer:
             _materialize.create_file(path, entry.size)
             # An empty file's chunk is the empty digest; nothing to fetch.
             return path, [entry.chunk] if entry.chunk.length else []
-        body, content_type = self._store.get(self._key(entry.target.relative_key))
-        data = _s3.decode_object(
-            body, content_type, expected_kind="chunkmap", expected_digest=entry.digest
-        )
-        chunks = _manifest.parse_chunkmap(data, entry.size)
+        if entry.is_binary:
+            chunks = self._read_binary_chain(entry)
+        else:
+            body, content_type = self._store.get(self._key(entry.target.relative_key))
+            data = _s3.decode_object(
+                body,
+                content_type,
+                expected_kind="chunkmap",
+                expected_digest=entry.digest,
+            )
+            chunks = _manifest.parse_chunkmap(data, entry.size)
         _materialize.create_file(path, entry.size)
         return path, list(chunks)
+
+    def _read_binary_chain(self, entry: ChunkmapFileEntry) -> list[ChunkEntry]:
+        """Follow a binary chunkmap's ``next`` links, head first, one GET per segment."""
+        assert entry.content_size is not None
+        segments: list[_manifest.BinarySegment] = []
+        seen: set[str] = set()
+        digest: str | None = entry.digest
+        key = entry.target.relative_key
+        while digest is not None:
+            if digest in seen:
+                raise VolumeProtocolError(f"chunkmap chain cycles back to {digest}")
+            if len(segments) >= _manifest.MAX_CHUNKMAP_SEGMENTS:
+                raise VolumeProtocolError(
+                    f"chunkmap chain has more than {_manifest.MAX_CHUNKMAP_SEGMENTS} segments"
+                )
+            seen.add(digest)
+            body, content_type = self._store.get(self._key(key))
+            data = _s3.decode_object(
+                body,
+                content_type,
+                expected_kind="chunkmap",
+                expected_digest=digest,
+                versions=("v2",),
+            )
+            if not segments and len(data) != entry.head_size:
+                raise VolumeProtocolError(
+                    f"head chunkmap segment is {len(data)} bytes, "
+                    f"the file record says {entry.head_size}"
+                )
+            segment = _manifest.parse_binary_segment(data)
+            segments.append(segment)
+            digest = segment.next_digest
+            if digest is not None:
+                key = relative_key(digest)
+        return list(
+            _manifest.join_binary_chain(
+                segments, entry.content_size, sparse=entry.sparse
+            )
+        )
 
     def _fetch_chunk(self, path: Path, chunk: ChunkEntry) -> int:
         # Compressed body and decoded bytes coexist until the write, so the

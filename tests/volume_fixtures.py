@@ -1,7 +1,8 @@
 """Builds a synthetic BDN volume the way cannery stores one.
 
-Produces canonical JSONL manifests and chunkmaps, zstd-compresses what the
-origin compresses, computes real BLAKE3 digests, and serves the objects from
+Produces canonical manifests (schema v1, or v2 when a file has a binary
+chunkmap chain), JSONL and binary chunkmaps, zstd-compresses what the origin
+compresses, computes real BLAKE3 digests, and serves the objects from
 an httpx MockTransport alongside fake token and resolve endpoints. Tests
 therefore exercise the real decode and verification paths.
 """
@@ -33,6 +34,8 @@ CANNERY_TOKEN = "jwt.cannery.token"
 CHUNK = "application/vnd.baseten.bdn.chunk.v1"
 CHUNKMAP = "application/vnd.baseten.bdn.chunkmap.v1"
 MANIFEST = "application/vnd.baseten.bdn.manifest.v1"
+MANIFEST_V2 = "application/vnd.baseten.bdn.manifest.v2"
+CHUNKMAP_V2 = "application/vnd.baseten.bdn.chunkmap.v2"
 
 EMPTY_DIGEST = digest_of(b"")
 MTIME = "2026-09-15T12:34:56.123456789Z"
@@ -67,6 +70,12 @@ class File:
     link_group: int | None = None
     compress: bool = False
     mtime: str | None = None
+    binary: bool = False
+    """Store a schema v2 binary chunkmap chain; needs ``chunk_size``."""
+    sparse: bool = False
+    """Binary only: all-zero chunks become hole entries with no object."""
+    segment_entries: int = 1000
+    """Binary only: entries per segment, so a small value forces a chain."""
 
 
 @dataclass
@@ -96,17 +105,79 @@ class Volume:
         )
         return digest
 
-    def put_manifest(self, records: list[dict[str, Any]]) -> None:
+    def put_manifest(
+        self, records: list[dict[str, Any]], content_type: str | None = None
+    ) -> None:
+        """Store the manifest under the Content-Type its header's schema names."""
+        if content_type is None:
+            content_type = (
+                MANIFEST_V2 if records[0]["manifest_schema"] == "v2" else MANIFEST
+            )
         self.objects = {
             k: v for k, v in self.objects.items() if k != full_key(self.manifest_digest)
         }
-        self.manifest_digest = self.put(jsonl(records), MANIFEST, compress=True)
+        self.manifest_digest = self.put(jsonl(records), content_type, compress=True)
+
+
+def binary_segment(
+    entries: list[tuple[int, int, bytes | None]],
+    *,
+    chunk_size: int,
+    total: int,
+    continuation: bool,
+    next_digest: str | None,
+) -> bytes:
+    """One binary chunkmap segment (segment format version 1); a ``None`` digest is a hole."""
+    flags = (1 if next_digest else 0) | (2 if continuation else 0)
+    flags |= 4 if any(raw is None for _, _, raw in entries) else 0
+    head = bytearray(b"CMAP" + (1).to_bytes(2, "little") + bytes([flags, 0]))
+    head += len(entries).to_bytes(4, "little") + chunk_size.to_bytes(4, "little")
+    head += total.to_bytes(8, "little")
+    head += bytes([0x09]) + bytes.fromhex(next_digest[3:]) if next_digest else bytes(33)
+    out = bytes(head).ljust(64, b"\0")
+    for offset, length, raw in entries:
+        line = offset.to_bytes(8, "little") + length.to_bytes(4, "little") + bytes(19)
+        line += bytes(33) if raw is None else bytes([0x01]) + raw
+        out += line
+    return out
+
+
+def put_binary_chain(volume: Volume, spec: File) -> tuple[str, int]:
+    """Store ``spec`` as a binary chunkmap chain; return (head digest, head byte size)."""
+    assert spec.chunk_size
+    entries: list[tuple[int, int, bytes | None]] = []
+    for offset in range(0, len(spec.data), spec.chunk_size):
+        piece = spec.data[offset : offset + spec.chunk_size]
+        if spec.sparse and not any(piece):
+            entries.append((offset, len(piece), None))
+            continue
+        volume.put(piece, CHUNK, compress=spec.compress)
+        entries.append((offset, len(piece), bytes.fromhex(digest_of(piece)[3:])))
+    groups = [
+        entries[i : i + spec.segment_entries]
+        for i in range(0, len(entries), spec.segment_entries)
+    ]
+    next_digest: str | None = None
+    size = 0
+    for index in reversed(range(len(groups))):
+        data = binary_segment(
+            groups[index],
+            chunk_size=spec.chunk_size,
+            total=len(spec.data),
+            continuation=index > 0,
+            next_digest=next_digest,
+        )
+        next_digest = volume.put(data, CHUNKMAP_V2, compress=True)
+        size = len(data)
+    assert next_digest
+    return next_digest, size
 
 
 def build_volume(tree: dict[str, File | Dir | Symlink]) -> Volume:
     volume = Volume()
     records: list[dict[str, Any]] = []
     total = 0
+    schema = "v1"
     for path, spec in tree.items():
         if isinstance(spec, Dir):
             record: dict[str, Any] = {
@@ -133,7 +204,21 @@ def build_volume(tree: dict[str, File | Dir | Symlink]) -> Volume:
                 record["mtime"] = spec.mtime
             if spec.link_group is not None:
                 record["link_group"] = spec.link_group
-            if spec.chunk_size is None:
+            if spec.binary:
+                digest, head_size = put_binary_chain(volume, spec)
+                record.update(
+                    {
+                        "_kind": "chunkmap",
+                        "digest": digest,
+                        "size": head_size,
+                        "content_size": len(spec.data),
+                        "target": {"relative_key": relative_key(digest)},
+                    }
+                )
+                if spec.sparse:
+                    record["sparse"] = True
+                schema = "v2"
+            elif spec.chunk_size is None:
                 # Push records even an empty file as one chunk: the empty digest.
                 volume.put(spec.data, CHUNK, compress=spec.compress)
                 record["_kind"] = "chunk"
@@ -159,15 +244,17 @@ def build_volume(tree: dict[str, File | Dir | Symlink]) -> Volume:
                     }
                 )
             records.append(record)
-    volume.put_manifest([manifest_header(len(records), total), PROVENANCE, *records])
+    volume.put_manifest(
+        [manifest_header(len(records), total, schema), PROVENANCE, *records]
+    )
     return volume
 
 
-def manifest_header(entries: int, total: int = 0) -> dict[str, Any]:
+def manifest_header(entries: int, total: int = 0, schema: str = "v1") -> dict[str, Any]:
     return {
         "_type": "manifest_header",
         "entry_count": entries,
-        "manifest_schema": "v1",
+        "manifest_schema": schema,
         "total_size": total,
     }
 
