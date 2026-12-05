@@ -6,7 +6,9 @@ import os
 import shutil
 import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import httpx
@@ -825,6 +827,39 @@ def test_expired_token_is_minted_again() -> None:
     volumes = services.client()
     volumes.fetch_manifest(REF)
     volumes.fetch_manifest(REF)
+    assert len(services.token_requests()) == 2
+
+
+def test_cached_volume_token_is_available_during_another_mint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = FakeServices(build_volume({}))
+    mint_started = Event()
+    release_mint = Event()
+    handle = services.handle
+
+    def stall_other_volume_mint(request: httpx.Request) -> httpx.Response:
+        if request.url.host == API_HOST and json.loads(request.content)["volumes"] == [
+            "other-volume"
+        ]:
+            mint_started.set()
+            assert release_mint.wait(timeout=10), "test did not release the mint"
+        return handle(request)
+
+    monkeypatch.setattr(services, "handle", stall_other_volume_mint)
+    other_ref = f"bdn:{NAMESPACE}/other-volume:step-100"
+    with services.client(close_http_client_on_close=True) as volumes:
+        cached_manifest = volumes.fetch_manifest(REF)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            mint = pool.submit(volumes.fetch_manifest, other_ref)
+            try:
+                assert mint_started.wait(timeout=5), "mint did not start"
+                cached = pool.submit(volumes.fetch_manifest, REF)
+                assert cached.result(timeout=5) == cached_manifest
+            finally:
+                release_mint.set()
+            mint.result(timeout=5)
+
     assert len(services.token_requests()) == 2
 
 
