@@ -164,6 +164,70 @@ Read and writable attachments differ in these ways:
 - Read attachments of one version share a mount on the node. Each writable
   attachment has a mount of its own.
 
+## GPU snapshot hooks
+
+With GPU snapshots on (`runtime.gpu_snapshot.enabled: true` in the truss
+config), Baseten captures a model's container once it is up and starts later
+replicas from that capture. `baseten.bdn.snapshot` lets the model prepare for
+the capture and pick up again after it. For example, the capture holds all of
+the GPU's memory, so a model can free what it can rebuild to make the snapshot
+smaller, and bring it back afterwards.
+
+A hook server answers Baseten's calls with the model's own `pause` and
+`resume`. `HookServer` takes plain functions and serves them from a thread of
+its own, which suits truss `load()`:
+
+```python
+from baseten.bdn import snapshot
+
+
+class Model:
+    def load(self):
+        self.engine = build_engine()
+        self.hooks = snapshot.HookServer(
+            pause=self.engine.sleep, resume=self.engine.wake_up
+        )
+        self.hooks.start()
+```
+
+`AsyncHookServer` takes `async def` functions and serves them on the running
+event loop, for code on asyncio. Both can be used as context managers, and
+`close()` stops serving.
+
+- Run one hook server per replica, in the process that owns the engine.
+  Starting a second one raises `SnapshotError`.
+- `pause` runs once, before the capture. It stops GPU work and gets the model
+  ready for the capture, such as by freeing GPU memory, in every process that
+  uses the GPU, since the whole replica is frozen together.
+- `resume` runs after the capture, in the captured container and in every
+  container restored from it. It undoes what `pause` did, redoes anything that
+  must be fresh after a restore, such as secrets, connections and random
+  seeds, and returns once the model can serve. A replica whose capture another
+  replica took never pauses, and its resume is skipped.
+- A hook that raises is reported to Baseten as a failure, and every later
+  pause or resume in the replica fails too, since a hook that stopped halfway
+  may not be safe to run again.
+- Where GPU snapshots are off, or outside Baseten, `start()` logs one line and
+  the hooks are never called, so the same code runs everywhere.
+
+The capture waits until the model's health check passes. A start script that
+starts its hook server before the server it launches is fully up, such as one
+that starts several GPU worker processes, also holds the capture until
+everything is loaded:
+
+```python
+with snapshot.HookServer(
+    pause=pause_all, resume=resume_all, hold_capture=True
+) as hooks:
+    server = subprocess.Popen(["uvicorn", "app:app", "--workers", "4"])
+    wait_for_workers(4)  # every worker is loaded
+    hooks.ready_for_capture()
+    server.wait()
+```
+
+Start the hook server before the model server: once the health check passes,
+Baseten waits only 30 seconds for the hooks before it captures without them.
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/).
