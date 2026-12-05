@@ -335,8 +335,7 @@ def test_a_chunkmap_typed_chunk_v2_is_not_read(tmp_path: Path) -> None:
 
 
 # --- real-writer fixtures ----------------------------------------------------
-# Dumped by the Rust writer at baseten commit cbdbbdf4fa2 with `reason: None` added to
-# a RemoteError initializer so the tree compiles; see fixtures/real_writer/README.md.
+# Produced by the volume writer; see fixtures/real_writer/README.md.
 
 SINGLE_TOTAL = 16778216
 CHAIN_TOTAL = 1099545182208
