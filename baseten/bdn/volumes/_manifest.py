@@ -12,14 +12,17 @@ from __future__ import annotations
 import datetime as dt
 import posixpath
 import re
+import struct
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Discriminator,
     Field,
+    Tag,
     TypeAdapter,
     ValidationError,
     model_validator,
@@ -159,13 +162,7 @@ class ChunkmapFileEntry(_PathEntry):
     content_size: int | None = Field(default=None, ge=0)
     """Set exactly when ``digest`` names a binary chunkmap (schema v2): the file's length."""
     sparse: bool = False
-    """The binary chunkmap may carry hole entries, which read as zeros."""
-
-    @model_validator(mode="after")
-    def _sparse_is_binary(self) -> ChunkmapFileEntry:
-        if self.sparse and self.content_size is None:
-            raise ValueError(f"sparse file {self.path!r} has no binary chunkmap")
-        return self
+    """The chunkmap may carry hole entries, which read as zeros."""
 
     @property
     def is_binary(self) -> bool:
@@ -215,9 +212,33 @@ class ChunkmapHeader(_Record):
 
 class ChunkmapChunk(ChunkEntry):
     type: Literal["chunk"] = Field(alias="_type")
+    hole: Literal[False] = False
 
 
-_ChunkmapRecord = Annotated[ChunkmapHeader | ChunkmapChunk, Field(discriminator="type")]
+class ChunkmapHole(_Record):
+    """``length`` bytes of zeros at ``offset``, backed by no object."""
+
+    model_config = ConfigDict(frozen=True, populate_by_name=True, extra="forbid")
+    type: Literal["chunk"] = Field(alias="_type")
+    hole: Literal[True]
+    length: int = Field(gt=0)
+    offset: int = Field(ge=0)
+
+
+def _chunkmap_tag(value: Any) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    if value.get("_type") == "chunkmap_header":
+        return "header"
+    return "hole" if value.get("hole") is True else "chunk"
+
+
+_ChunkmapRecord = Annotated[
+    Annotated[ChunkmapHeader, Tag("header")]
+    | Annotated[ChunkmapChunk, Tag("chunk")]
+    | Annotated[ChunkmapHole, Tag("hole")],
+    Discriminator(_chunkmap_tag),
+]
 _CHUNKMAP_RECORD = TypeAdapter(_ChunkmapRecord)
 
 
@@ -297,9 +318,12 @@ def parse_manifest(body: bytes) -> Manifest:
     return Manifest(header=header, entries=tuple(entries))
 
 
-def parse_chunkmap(body: bytes, expected_size: int) -> list[ChunkmapChunk]:
+def parse_chunkmap(
+    body: bytes, expected_size: int, *, sparse: bool = False
+) -> list[ChunkmapChunk]:
+    """Data chunks of a JSONL chunkmap, in file order; holes read as zeros."""
     header: ChunkmapHeader | None = None
-    chunks: list[ChunkmapChunk] = []
+    entries: list[ChunkmapChunk | ChunkmapHole] = []
     for number, line in enumerate(_lines(body, "chunkmap"), start=1):
         try:
             record = _CHUNKMAP_RECORD.validate_json(line)
@@ -312,12 +336,12 @@ def parse_chunkmap(body: bytes, expected_size: int) -> list[ChunkmapChunk]:
                 raise VolumeProtocolError("chunkmap carries two headers")
             header = record
         else:
-            chunks.append(record)
+            entries.append(record)
     if header is None:
         raise VolumeProtocolError("chunkmap has no chunkmap_header record")
-    if header.chunk_count != len(chunks):
+    if header.chunk_count != len(entries):
         raise VolumeProtocolError(
-            f"chunkmap header counts {header.chunk_count} chunks, found {len(chunks)}"
+            f"chunkmap header counts {header.chunk_count} chunks, found {len(entries)}"
         )
     if header.file_size != expected_size:
         raise VolumeProtocolError(
@@ -326,17 +350,22 @@ def parse_chunkmap(body: bytes, expected_size: int) -> list[ChunkmapChunk]:
     # Contiguous from zero: a gap or overlap would leave the preallocated
     # file with zeros or torn bytes that no digest check would catch.
     expected_offset = 0
-    for chunk in chunks:
-        if chunk.offset != expected_offset:
+    for entry in entries:
+        if entry.offset != expected_offset:
             raise VolumeProtocolError(
-                f"chunkmap chunk at offset {chunk.offset} is not contiguous (expected {expected_offset})"
+                f"chunkmap chunk at offset {entry.offset} is not contiguous (expected {expected_offset})"
             )
-        expected_offset += chunk.length
+        expected_offset += entry.length
     if expected_offset != expected_size:
         raise VolumeProtocolError(
             f"chunkmap chunks sum to {expected_offset} bytes, file is {expected_size}"
         )
-    return chunks
+    has_holes = any(isinstance(entry, ChunkmapHole) for entry in entries)
+    if has_holes and not sparse:
+        raise VolumeProtocolError("chunkmap has holes under a file not marked sparse")
+    if sparse and not has_holes:
+        raise VolumeProtocolError("file is marked sparse but its chunkmap has no holes")
+    return [entry for entry in entries if isinstance(entry, ChunkmapChunk)]
 
 
 # Each constant is fixed by the schema v2 chunkmap format.
@@ -344,6 +373,11 @@ CHUNKMAP_MAGIC = b"CMAP"  # segment magic
 MAX_CHUNKMAP_SEGMENTS = 64  # most segments in one chain
 MAX_OBJECT_SIZE = 8 * 1024 * 1024  # largest object, equal to the chunk size
 _LINE = 64  # header and entry size in bytes
+# Little-endian, no padding: magic, version, flags, reserved, entry count,
+# chunk size, total content size, next digest, reserved.
+_SEGMENT_HEADER = struct.Struct("<4sHBBIIQ33s7s")
+# offset, length, reserved, digest (all zero for a hole).
+_SEGMENT_ENTRY = struct.Struct("<QI19s33s")
 _FLAG_HAS_NEXT = 1
 _FLAG_IS_CONTINUATION = 2
 _FLAG_HAS_HOLES = 4
@@ -385,19 +419,24 @@ def parse_binary_segment(data: bytes) -> BinarySegment:
         raise VolumeProtocolError(
             f"chunkmap segment is {len(data)} bytes, over the {MAX_OBJECT_SIZE} object limit"
         )
-    if data[:4] != CHUNKMAP_MAGIC:
+    (
+        magic,
+        version,
+        flags,
+        reserved,
+        chunk_count,
+        chunk_size,
+        total,
+        next_raw,
+        tail,
+    ) = _SEGMENT_HEADER.unpack_from(data)
+    if magic != CHUNKMAP_MAGIC:
         raise VolumeProtocolError("chunkmap segment has the wrong magic")
-    version = int.from_bytes(data[4:6], "little")
     if version != 1:
         raise VolumeProtocolError(f"unsupported chunkmap segment version {version}")
-    flags = data[6]
-    chunk_count = int.from_bytes(data[8:12], "little")
-    chunk_size = int.from_bytes(data[12:16], "little")
-    total = int.from_bytes(data[16:24], "little")
-    next_raw = data[24:57]
     if flags & ~_FLAGS_DEFINED:
         raise VolumeProtocolError("chunkmap segment sets an undefined flag")
-    if data[7] != 0 or any(data[57:64]):
+    if reserved != 0 or any(tail):
         raise VolumeProtocolError("chunkmap segment has a non-zero reserved byte")
     if not 0 < chunk_size <= MAX_OBJECT_SIZE:
         raise VolumeProtocolError(f"chunkmap chunk_size {chunk_size} is out of range")
@@ -417,12 +456,11 @@ def parse_binary_segment(data: bytes) -> BinarySegment:
     covered: list[tuple[int, int]] = []
     hole_seen = False
     for index in range(chunk_count):
-        line = data[_LINE * (index + 1) : _LINE * (index + 2)]
-        offset = int.from_bytes(line[0:8], "little")
-        length = int.from_bytes(line[8:12], "little")
-        if any(line[12:31]):
+        offset, length, entry_reserved, raw = _SEGMENT_ENTRY.unpack_from(
+            data, _LINE * (index + 1)
+        )
+        if any(entry_reserved):
             raise VolumeProtocolError("chunkmap entry has a non-zero reserved byte")
-        raw = line[31:64]
         covered.append((offset, length))
         if not any(raw):
             hole_seen = True

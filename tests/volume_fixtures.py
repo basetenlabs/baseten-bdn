@@ -73,7 +73,7 @@ class File:
     binary: bool = False
     """Store a schema v2 binary chunkmap chain; needs ``chunk_size``."""
     sparse: bool = False
-    """Binary only: all-zero chunks become hole entries with no object."""
+    """All-zero chunks become hole entries with no object."""
     segment_entries: int = 1000
     """Binary only: entries per segment, so a small value forces a chain."""
 
@@ -227,6 +227,16 @@ def build_volume(tree: dict[str, File | Dir | Symlink]) -> Volume:
                 chunks = []
                 for offset in range(0, len(spec.data), spec.chunk_size):
                     piece = spec.data[offset : offset + spec.chunk_size]
+                    if spec.sparse and not any(piece):
+                        chunks.append(
+                            {
+                                "_type": "chunk",
+                                "hole": True,
+                                "length": len(piece),
+                                "offset": offset,
+                            }
+                        )
+                        continue
                     volume.put(piece, CHUNK, compress=spec.compress)
                     chunks.append({"_type": "chunk", **chunk_record(piece, offset)})
                 header = {
@@ -243,6 +253,8 @@ def build_volume(tree: dict[str, File | Dir | Symlink]) -> Volume:
                         "target": {"relative_key": relative_key(digest)},
                     }
                 )
+                if spec.sparse:
+                    record["sparse"] = True
             records.append(record)
     volume.put_manifest(
         [manifest_header(len(records), total, schema), PROVENANCE, *records]

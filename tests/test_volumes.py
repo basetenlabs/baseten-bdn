@@ -431,6 +431,62 @@ def test_parse_chunkmap_requires_contiguous_chunks_summing_to_the_file_size() ->
         _manifest.parse_chunkmap(jsonl([header(2), chunk(0, 6), chunk(6, 4)]), 11)
 
 
+def _jsonl_hole(**fields: Any) -> dict[str, Any]:
+    return {"_type": "chunk", "hole": True, "length": 4, "offset": 6, **fields}
+
+
+def _jsonl_data_chunk(offset: int, length: int, **fields: Any) -> dict[str, Any]:
+    digest = "b3:" + "ab" * 32
+    return {
+        "_type": "chunk",
+        "digest": digest,
+        "length": length,
+        "offset": offset,
+        "target": {"relative_key": relative_key(digest)},
+        **fields,
+    }
+
+
+def _hole_chunkmap(*records: dict[str, Any]) -> bytes:
+    header = {"_type": "chunkmap_header", "chunk_count": len(records), "file_size": 10}
+    return jsonl([header, *records])
+
+
+def test_parse_chunkmap_reads_hole_records_and_returns_only_data_chunks() -> None:
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), _jsonl_hole())
+    chunks = _manifest.parse_chunkmap(body, 10, sparse=True)
+    assert [(c.offset, c.length) for c in chunks] == [(0, 6)]
+
+
+def test_parse_chunkmap_holes_must_match_the_sparse_flag() -> None:
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), _jsonl_hole())
+    with pytest.raises(VolumeProtocolError, match="not marked sparse"):
+        _manifest.parse_chunkmap(body, 10)
+    plain = _hole_chunkmap(_jsonl_data_chunk(0, 10))
+    with pytest.raises(VolumeProtocolError, match="marked sparse"):
+        _manifest.parse_chunkmap(plain, 10, sparse=True)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"hole": False, "digest": None, "target": None},  # hole:false, no digest
+        {"digest": None},  # data chunk with a null digest
+        {"length": 0},  # zero-length hole
+        {"digest": "b3:" + "ab" * 32},  # hole carrying a digest
+        {"target": {"relative_key": "x"}},  # hole carrying a target
+    ],
+)
+def test_parse_chunkmap_rejects_malformed_hole_records(bad: dict[str, Any]) -> None:
+    if bad.get("hole") is False or bad == {"digest": None}:
+        record = {"_type": "chunk", "length": 4, "offset": 6, **bad}
+    else:
+        record = _jsonl_hole(**bad)
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), record)
+    with pytest.raises(VolumeProtocolError, match="off contract"):
+        _manifest.parse_chunkmap(body, 10, sparse=True)
+
+
 # --- containment and selection ----------------------------------------------
 
 
@@ -1101,6 +1157,22 @@ def test_pull_writes_zeros_for_holes_without_fetching_them(tmp_path: Path) -> No
 
     assert (tmp_path / "out/s.bin").read_bytes() == data
     assert len(services.s3_requests()) == 1 + 1 + 2  # the hole costs no GET
+
+
+@posix_only
+def test_pull_writes_zeros_for_holes_in_a_schema_v1_jsonl_chunkmap(
+    tmp_path: Path,
+) -> None:
+    data = b"a" * 1000 + bytes(1000) + b"b" * 500
+    tree: dict[str, File | Dir | Symlink] = {
+        "s.bin": File(data, chunk_size=1000, sparse=True)
+    }
+    services = FakeServices(build_volume(tree))
+
+    services.client().pull(REF, tmp_path / "out")
+
+    assert (tmp_path / "out/s.bin").read_bytes() == data
+    assert len(services.s3_requests()) == 1 + 1 + 2  # manifest, chunkmap, 2 chunks
 
 
 @posix_only

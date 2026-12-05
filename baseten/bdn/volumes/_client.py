@@ -564,7 +564,7 @@ class _Materializer:
                 expected_kind="chunkmap",
                 expected_digest=entry.digest,
             )
-            chunks = _manifest.parse_chunkmap(data, entry.size)
+            chunks = _manifest.parse_chunkmap(data, entry.size, sparse=entry.sparse)
         _materialize.create_file(path, entry.size)
         return path, list(chunks)
 
