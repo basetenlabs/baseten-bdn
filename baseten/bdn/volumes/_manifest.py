@@ -2,8 +2,9 @@
 
 A manifest is JSONL: one minified record per line, discriminated on ``_type``
 and, for files, ``_kind``. It is flat; every entry carries its full path and
-records may arrive in any order. A chunkmap is a second JSONL object that a
-large file's record points at.
+records may arrive in any order. A large file's record points at a chunkmap:
+a JSONL object (manifest schema v1) or a chain of binary ``CMAP`` segments
+(manifest schema v2).
 """
 
 from __future__ import annotations
@@ -11,20 +12,24 @@ from __future__ import annotations
 import datetime as dt
 import posixpath
 import re
+import struct
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from typing import Annotated, Literal
+from itertools import pairwise
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Discriminator,
     Field,
+    Tag,
     TypeAdapter,
     ValidationError,
     model_validator,
 )
 
-from baseten.bdn.volumes._cannery import DIGEST_PATTERN, ObjectTarget
+from baseten.bdn.volumes._cannery import DIGEST_PATTERN, ObjectTarget, relative_key
 from baseten.bdn.volumes._errors import (
     VolumePathError,
     VolumeProtocolError,
@@ -46,10 +51,30 @@ class _Record(BaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
 
+MANIFEST_SCHEMAS = ("v1", "v2")
+
+
+MAX_MANIFEST_SHARDS = 64
+
+
 class ManifestHeader(_Record):
     type: Literal["manifest_header"] = Field(alias="_type")
     entry_count: int = Field(ge=0)
-    manifest_schema: Literal["v1"]
+    manifest_schema: str
+    total_size: int = Field(ge=0)
+    kind: Literal["head", "shard"] | None = Field(default=None, alias="_kind")
+    """``head`` or ``shard`` for a sharded manifest; absent for a single document."""
+    shards: int | None = Field(default=None, ge=1, le=MAX_MANIFEST_SHARDS)
+    """Head only: how many ``manifest_shard`` records follow."""
+
+
+class ManifestShardRef(_Record):
+    """A head document's pointer to one shard, in canonical path order."""
+
+    type: Literal["manifest_shard"] = Field(alias="_type")
+    digest: str = Field(pattern=DIGEST_PATTERN)
+    entry_count: int = Field(ge=1)
+    first_path: str
     total_size: int = Field(ge=0)
 
 
@@ -147,9 +172,31 @@ class ChunkmapFileEntry(_PathEntry):
     type: Literal["file"] = Field(alias="_type")
     kind: Literal["chunkmap"] = Field(alias="_kind")
     digest: str = Field(pattern=DIGEST_PATTERN)
-    size: int = Field(ge=0)
+    recorded_size: int = Field(alias="size", ge=0)
+    """The JSON ``size``: the file's length, or for a binary chunkmap the head
+    segment's byte size. Read ``size`` and ``head_size`` instead."""
     target: ObjectTarget
     link_group: int | None = None
+    content_size: int | None = Field(default=None, ge=0)
+    """Set exactly when ``digest`` names a binary chunkmap (schema v2): the file's length."""
+    sparse: bool = False
+    """The chunkmap may carry hole entries, which read as zeros."""
+
+    @property
+    def is_binary(self) -> bool:
+        return self.content_size is not None
+
+    @property
+    def size(self) -> int:
+        """The file's length, whichever chunkmap format names its chunks."""
+        if self.content_size is None:
+            return self.recorded_size
+        return self.content_size
+
+    @property
+    def head_size(self) -> int | None:
+        """Byte size of the head segment of a binary chunkmap; None for a JSONL one."""
+        return None if self.content_size is None else self.recorded_size
 
 
 class SlabmapFileEntry(_PathEntry):
@@ -163,6 +210,7 @@ FileEntry = ChunkFileEntry | ChunkmapFileEntry
 PathEntry = DirectoryEntry | SymlinkEntry | ChunkFileEntry | ChunkmapFileEntry
 _ManifestRecord = Annotated[
     ManifestHeader
+    | ManifestShardRef
     | Provenance
     | DirectoryEntry
     | SymlinkEntry
@@ -183,9 +231,33 @@ class ChunkmapHeader(_Record):
 
 class ChunkmapChunk(ChunkEntry):
     type: Literal["chunk"] = Field(alias="_type")
+    hole: Literal[False] = False
 
 
-_ChunkmapRecord = Annotated[ChunkmapHeader | ChunkmapChunk, Field(discriminator="type")]
+class ChunkmapHole(_Record):
+    """``length`` bytes of zeros at ``offset``, backed by no object."""
+
+    model_config = ConfigDict(frozen=True, populate_by_name=True, extra="forbid")
+    type: Literal["chunk"] = Field(alias="_type")
+    hole: Literal[True]
+    length: int = Field(gt=0)
+    offset: int = Field(ge=0)
+
+
+def _chunkmap_tag(value: Any) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    if value.get("_type") == "chunkmap_header":
+        return "header"
+    return "hole" if value.get("hole") is True else "chunk"
+
+
+_ChunkmapRecord = Annotated[
+    Annotated[ChunkmapHeader, Tag("header")]
+    | Annotated[ChunkmapChunk, Tag("chunk")]
+    | Annotated[ChunkmapHole, Tag("hole")],
+    Discriminator(_chunkmap_tag),
+]
 _CHUNKMAP_RECORD = TypeAdapter(_ChunkmapRecord)
 
 
@@ -234,8 +306,19 @@ def _lines(body: bytes, what: str) -> list[bytes]:
     return lines
 
 
-def parse_manifest(body: bytes) -> Manifest:
+class ManifestDocument(BaseModel):
+    """One parsed manifest object: a whole manifest, a sharded head, or one shard."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    header: ManifestHeader
+    shards: tuple[ManifestShardRef, ...]
+    entries: tuple[PathEntry, ...]
+
+
+def parse_manifest_document(body: bytes) -> ManifestDocument:
     header: ManifestHeader | None = None
+    shards: list[ManifestShardRef] = []
     entries: list[PathEntry] = []
     for number, line in enumerate(_lines(body, "manifest"), start=1):
         try:
@@ -248,6 +331,8 @@ def parse_manifest(body: bytes) -> Manifest:
             if header is not None:
                 raise VolumeProtocolError("manifest carries two headers")
             header = record
+        elif isinstance(record, ManifestShardRef):
+            shards.append(record)
         elif isinstance(record, Provenance):
             continue
         elif isinstance(record, SlabmapFileEntry):
@@ -258,12 +343,100 @@ def parse_manifest(body: bytes) -> Manifest:
             entries.append(record)
     if header is None:
         raise VolumeProtocolError("manifest has no manifest_header record")
+    if header.manifest_schema not in MANIFEST_SCHEMAS:
+        raise VolumeUnsupportedError(
+            f"manifest schema {header.manifest_schema!r} is newer than this SDK reads; upgrade"
+        )
+    return ManifestDocument(header=header, shards=tuple(shards), entries=tuple(entries))
+
+
+def parse_manifest(body: bytes) -> Manifest:
+    """A manifest that is one document; a sharded head or a bare shard is refused."""
+    document = parse_manifest_document(body)
+    if document.header.kind is not None or document.shards:
+        raise VolumeProtocolError(
+            f"manifest is a sharded {document.header.kind or 'document'}, not a whole manifest"
+        )
+    return Manifest(header=document.header, entries=document.entries)
+
+
+def _canonical_key(path: str) -> tuple[bytes, ...]:
+    """Canonical path order: byte order per component, so ``/`` sorts before any byte."""
+    return tuple(part.encode() for part in path.lstrip("/").split("/"))
+
+
+def check_manifest_head(head: ManifestDocument) -> tuple[ManifestShardRef, ...]:
+    """Validate a sharded head against its own header and return its shard list."""
+    header = head.header
+    if header.kind != "head" or header.shards is None:
+        raise VolumeProtocolError("manifest head header is not marked head with shards")
+    if head.entries:
+        raise VolumeProtocolError("manifest head carries entries")
+    refs = head.shards
+    if len(refs) != header.shards:
+        raise VolumeProtocolError(
+            f"manifest head counts {header.shards} shards, lists {len(refs)}"
+        )
+    if len({ref.digest for ref in refs}) != len(refs):
+        raise VolumeProtocolError("manifest head lists a shard digest twice")
+    if sum(ref.entry_count for ref in refs) != header.entry_count:
+        raise VolumeProtocolError("manifest shard entry counts do not sum to the head")
+    if sum(ref.total_size for ref in refs) != header.total_size:
+        raise VolumeProtocolError("manifest shard sizes do not sum to the head")
+    keys = [_canonical_key(ref.first_path) for ref in refs]
+    if any(a >= b for a, b in pairwise(keys)):
+        raise VolumeProtocolError("manifest shards are not in strict path order")
+    return refs
+
+
+def join_manifest_shards(
+    head: ManifestDocument, shards: Sequence[tuple[ManifestShardRef, ManifestDocument]]
+) -> Manifest:
+    """Check each fetched shard against the head's record of it and join them in order."""
+    entries: list[PathEntry] = []
+    for ref, shard in shards:
+        header = shard.header
+        if header.kind != "shard" or header.shards is not None or shard.shards:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} is not a plain shard document"
+            )
+        if header.manifest_schema != head.header.manifest_schema:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} schema differs from the head"
+            )
+        if not shard.entries or len(shard.entries) != header.entry_count:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} has {len(shard.entries)} entries, "
+                f"header counts {header.entry_count}"
+            )
+        if (header.entry_count, header.total_size) != (ref.entry_count, ref.total_size):
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} disagrees with the head's record of it"
+            )
+        if shard.entries[0].path != ref.first_path:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} starts at {shard.entries[0].path!r}, "
+                f"the head says {ref.first_path!r}"
+            )
+        entries.extend(shard.entries)
+    keys = [_canonical_key(entry.path) for entry in entries]
+    if any(a >= b for a, b in pairwise(keys)):
+        raise VolumeProtocolError("manifest shard entries are not in strict path order")
+    header = ManifestHeader(
+        type="manifest_header",
+        entry_count=head.header.entry_count,
+        manifest_schema=head.header.manifest_schema,
+        total_size=head.header.total_size,
+    )
     return Manifest(header=header, entries=tuple(entries))
 
 
-def parse_chunkmap(body: bytes, expected_size: int) -> list[ChunkmapChunk]:
+def parse_chunkmap(
+    body: bytes, expected_size: int, *, sparse: bool = False
+) -> list[ChunkmapChunk]:
+    """Data chunks of a JSONL chunkmap, in file order; holes read as zeros."""
     header: ChunkmapHeader | None = None
-    chunks: list[ChunkmapChunk] = []
+    entries: list[ChunkmapChunk | ChunkmapHole] = []
     for number, line in enumerate(_lines(body, "chunkmap"), start=1):
         try:
             record = _CHUNKMAP_RECORD.validate_json(line)
@@ -276,12 +449,12 @@ def parse_chunkmap(body: bytes, expected_size: int) -> list[ChunkmapChunk]:
                 raise VolumeProtocolError("chunkmap carries two headers")
             header = record
         else:
-            chunks.append(record)
+            entries.append(record)
     if header is None:
         raise VolumeProtocolError("chunkmap has no chunkmap_header record")
-    if header.chunk_count != len(chunks):
+    if header.chunk_count != len(entries):
         raise VolumeProtocolError(
-            f"chunkmap header counts {header.chunk_count} chunks, found {len(chunks)}"
+            f"chunkmap header counts {header.chunk_count} chunks, found {len(entries)}"
         )
     if header.file_size != expected_size:
         raise VolumeProtocolError(
@@ -290,15 +463,190 @@ def parse_chunkmap(body: bytes, expected_size: int) -> list[ChunkmapChunk]:
     # Contiguous from zero: a gap or overlap would leave the preallocated
     # file with zeros or torn bytes that no digest check would catch.
     expected_offset = 0
-    for chunk in chunks:
-        if chunk.offset != expected_offset:
+    for entry in entries:
+        if entry.offset != expected_offset:
             raise VolumeProtocolError(
-                f"chunkmap chunk at offset {chunk.offset} is not contiguous (expected {expected_offset})"
+                f"chunkmap chunk at offset {entry.offset} is not contiguous (expected {expected_offset})"
             )
-        expected_offset += chunk.length
+        expected_offset += entry.length
     if expected_offset != expected_size:
         raise VolumeProtocolError(
             f"chunkmap chunks sum to {expected_offset} bytes, file is {expected_size}"
+        )
+    has_holes = any(isinstance(entry, ChunkmapHole) for entry in entries)
+    if has_holes and not sparse:
+        raise VolumeProtocolError("chunkmap has holes under a file not marked sparse")
+    if sparse and not has_holes:
+        raise VolumeProtocolError("file is marked sparse but its chunkmap has no holes")
+    return [entry for entry in entries if isinstance(entry, ChunkmapChunk)]
+
+
+# Each constant is fixed by the schema v2 chunkmap format.
+CHUNKMAP_MAGIC = b"CMAP"  # segment magic
+MAX_CHUNKMAP_SEGMENTS = 64  # most segments in one chain
+MAX_OBJECT_SIZE = 8 * 1024 * 1024  # largest object, equal to the chunk size
+_LINE = 64  # header and entry size in bytes
+# Little-endian, no padding: magic, version, flags, reserved, entry count,
+# chunk size, total content size, next digest, reserved.
+_SEGMENT_HEADER = struct.Struct("<4sHBBIIQ33s7s")
+# offset, length, reserved, digest (all zero for a hole).
+_SEGMENT_ENTRY = struct.Struct("<QI19s33s")
+_FLAG_HAS_NEXT = 1
+_FLAG_IS_CONTINUATION = 2
+_FLAG_HAS_HOLES = 4
+_FLAGS_DEFINED = _FLAG_HAS_NEXT | _FLAG_IS_CONTINUATION | _FLAG_HAS_HOLES
+# A digest is one prefix byte (object kind << 3 | hash algorithm) and 32 hash
+# bytes. Blake3 is algorithm 1; chunks are kind 0 and chunkmaps kind 1.
+_CHUNK_BLAKE3_PREFIX = 0x01
+_CHUNKMAP_BLAKE3_PREFIX = 0x09
+
+
+class BinarySegment(BaseModel):
+    """One decoded ``CMAP`` segment: its entries and the digest of the next segment.
+
+    Three version numbers are in play: the manifest ``manifest_schema`` ``v2``,
+    the object Content-Type ``chunkmap.v2``, and the segment's own format
+    version, which is 1.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    chunk_size: int
+    total_content_size: int
+    is_continuation: bool
+    next_digest: str | None
+    chunks: tuple[ChunkmapChunk, ...]
+    """Data chunks only, in file order; holes are accounted for in ``covered``."""
+    covered: tuple[tuple[int, int], ...]
+    """Every entry's (offset, length), holes included."""
+    has_holes: bool
+
+
+def parse_binary_segment(data: bytes) -> BinarySegment:
+    """Decode one binary chunkmap segment, refusing any non-canonical byte."""
+    if len(data) < _LINE:
+        raise VolumeProtocolError(
+            f"chunkmap segment is {len(data)} bytes, under its header"
+        )
+    if len(data) > MAX_OBJECT_SIZE:
+        raise VolumeProtocolError(
+            f"chunkmap segment is {len(data)} bytes, over the {MAX_OBJECT_SIZE} object limit"
+        )
+    (
+        magic,
+        version,
+        flags,
+        reserved,
+        chunk_count,
+        chunk_size,
+        total,
+        next_raw,
+        tail,
+    ) = _SEGMENT_HEADER.unpack_from(data)
+    if magic != CHUNKMAP_MAGIC:
+        raise VolumeProtocolError("chunkmap segment has the wrong magic")
+    if version != 1:
+        raise VolumeProtocolError(f"unsupported chunkmap segment version {version}")
+    if flags & ~_FLAGS_DEFINED:
+        raise VolumeProtocolError("chunkmap segment sets an undefined flag")
+    if reserved != 0 or any(tail):
+        raise VolumeProtocolError("chunkmap segment has a non-zero reserved byte")
+    if not 0 < chunk_size <= MAX_OBJECT_SIZE:
+        raise VolumeProtocolError(f"chunkmap chunk_size {chunk_size} is out of range")
+    if len(data) != _LINE + chunk_count * _LINE:
+        raise VolumeProtocolError(
+            f"chunkmap segment is {len(data)} bytes, header counts {chunk_count} entries"
+        )
+    has_next = bool(flags & _FLAG_HAS_NEXT)
+    if has_next == (not any(next_raw)):
+        raise VolumeProtocolError("chunkmap HAS_NEXT disagrees with its next digest")
+    next_digest: str | None = None
+    if has_next:
+        if next_raw[0] != _CHUNKMAP_BLAKE3_PREFIX:
+            raise VolumeProtocolError("chunkmap next is not a blake3 chunkmap digest")
+        next_digest = "b3:" + next_raw[1:].hex()
+    chunks: list[ChunkmapChunk] = []
+    covered: list[tuple[int, int]] = []
+    hole_seen = False
+    for index in range(chunk_count):
+        offset, length, entry_reserved, raw = _SEGMENT_ENTRY.unpack_from(
+            data, _LINE * (index + 1)
+        )
+        if any(entry_reserved):
+            raise VolumeProtocolError("chunkmap entry has a non-zero reserved byte")
+        covered.append((offset, length))
+        if not any(raw):
+            hole_seen = True
+            continue
+        if raw[0] != _CHUNK_BLAKE3_PREFIX:
+            raise VolumeProtocolError("chunkmap entry is not a blake3 chunk digest")
+        digest = "b3:" + raw[1:].hex()
+        chunks.append(
+            ChunkmapChunk(
+                type="chunk",
+                digest=digest,
+                length=length,
+                offset=offset,
+                target=ObjectTarget(relative_key=relative_key(digest)),
+            )
+        )
+    if hole_seen != bool(flags & _FLAG_HAS_HOLES):
+        raise VolumeProtocolError("chunkmap HAS_HOLES disagrees with its entries")
+    return BinarySegment(
+        chunk_size=chunk_size,
+        total_content_size=total,
+        is_continuation=bool(flags & _FLAG_IS_CONTINUATION),
+        next_digest=next_digest,
+        chunks=tuple(chunks),
+        covered=tuple(covered),
+        has_holes=hole_seen,
+    )
+
+
+def join_binary_chain(
+    segments: Sequence[BinarySegment], expected_size: int, *, sparse: bool
+) -> list[ChunkmapChunk]:
+    """Check a head-first chain against the file record and return its data chunks."""
+    if not segments or segments[0].is_continuation:
+        raise VolumeProtocolError("chunkmap chain does not start at a head segment")
+    chunk_size = segments[0].chunk_size
+    chunks: list[ChunkmapChunk] = []
+    expected_offset = 0
+    for position, segment in enumerate(segments):
+        if position > 0 and not segment.is_continuation:
+            raise VolumeProtocolError(
+                "chunkmap continuation segment is flagged as a head"
+            )
+        if position > 0 and not segment.covered:
+            raise VolumeProtocolError("chunkmap continuation segment has no entries")
+        if segment.chunk_size != chunk_size:
+            raise VolumeProtocolError("chunkmap segments disagree on chunk_size")
+        if segment.total_content_size != expected_size:
+            raise VolumeProtocolError(
+                f"chunkmap segment covers {segment.total_content_size} bytes, "
+                f"the file record says {expected_size}"
+            )
+        for offset, length in segment.covered:
+            if offset != expected_offset:
+                raise VolumeProtocolError(
+                    f"chunkmap entry at offset {offset} is not contiguous (expected {expected_offset})"
+                )
+            if length == 0 or length > chunk_size:
+                raise VolumeProtocolError(
+                    f"chunkmap entry of {length} bytes breaks chunk_size"
+                )
+            expected_offset += length
+            if expected_offset < expected_size and length != chunk_size:
+                raise VolumeProtocolError("chunkmap has a short chunk before the last")
+        chunks.extend(segment.chunks)
+    has_holes = any(segment.has_holes for segment in segments)
+    if has_holes and not sparse:
+        raise VolumeProtocolError("chunkmap has holes under a file not marked sparse")
+    if sparse and not has_holes:
+        raise VolumeProtocolError("file is marked sparse but its chunkmap has no holes")
+    if expected_offset != expected_size:
+        raise VolumeProtocolError(
+            f"chunkmap entries sum to {expected_offset} bytes, file is {expected_size}"
         )
     return chunks
 
