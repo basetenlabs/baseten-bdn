@@ -417,22 +417,53 @@ class VolumeClient:
     ) -> Manifest:
         resolved = resolution.resolved
         key = _object_key(resolved.org_id, ref.namespace, resolved.target.relative_key)
+        document = self._fetch_manifest_document(
+            store, key, resolved.origin_digest, expect_shard=False
+        )
+        if document.header.kind is None and not document.shards:
+            return Manifest(header=document.header, entries=document.entries)
+        shards = [
+            (
+                shard_ref,
+                self._fetch_manifest_document(
+                    store,
+                    _object_key(
+                        resolved.org_id, ref.namespace, relative_key(shard_ref.digest)
+                    ),
+                    shard_ref.digest,
+                    expect_shard=True,
+                ),
+            )
+            for shard_ref in _manifest.check_manifest_head(document)
+        ]
+        return _manifest.join_manifest_shards(document, shards)
+
+    @staticmethod
+    def _fetch_manifest_document(
+        store: _s3.ObjectStore, key: str, digest: str, *, expect_shard: bool
+    ) -> _manifest.ManifestDocument:
         body, content_type = store.get(key)
         data = _s3.decode_object(
             body,
             content_type,
             expected_kind="manifest",
-            expected_digest=resolved.origin_digest,
+            expected_digest=digest,
             versions=_manifest.MANIFEST_SCHEMAS,
         )
-        manifest = _manifest.parse_manifest(data)
+        document = _manifest.parse_manifest_document(data)
         version = _s3.content_version(content_type, expected_kind="manifest")
-        if manifest.header.manifest_schema != version:
+        if document.header.manifest_schema != version:
             raise VolumeProtocolError(
-                f"manifest header says schema {manifest.header.manifest_schema}, "
+                f"manifest header says schema {document.header.manifest_schema}, "
                 f"its Content-Type says {version}"
             )
-        return manifest
+        if expect_shard != (document.header.kind == "shard"):
+            raise VolumeProtocolError(
+                "a manifest shard cannot be the volume's version, and a head cannot be a shard"
+                if not expect_shard
+                else f"manifest object {digest} is not a shard"
+            )
+        return document
 
 
 class _CredentialSource:
@@ -557,16 +588,30 @@ class _Materializer:
         if entry.is_binary:
             chunks = self._read_binary_chain(entry)
         else:
-            body, content_type = self._store.get(self._key(entry.target.relative_key))
-            data = _s3.decode_object(
-                body,
-                content_type,
-                expected_kind="chunkmap",
-                expected_digest=entry.digest,
+            data = self._get_chunkmap_object(
+                entry.target.relative_key, entry.digest, binary=False
             )
             chunks = _manifest.parse_chunkmap(data, entry.size, sparse=entry.sparse)
         _materialize.create_file(path, entry.size)
         return path, list(chunks)
+
+    def _get_chunkmap_object(
+        self, relative_key: str, digest: str, *, binary: bool
+    ) -> bytes:
+        """GET a chunkmap object; the writer may store one under a chunk Content-Type.
+
+        The format is the file record's (``binary``); its bytes must agree, which
+        parsing enforces (a ``CMAP`` magic or JSONL lines).
+        """
+        body, content_type = self._store.get(self._key(relative_key))
+        as_chunk = _s3.content_kind(content_type) == "chunk"
+        return _s3.decode_object(
+            body,
+            content_type,
+            expected_kind="chunk" if as_chunk else "chunkmap",
+            expected_digest=digest,
+            versions=("v2",) if binary and not as_chunk else ("v1",),
+        )
 
     def _read_binary_chain(self, entry: ChunkmapFileEntry) -> list[ChunkEntry]:
         """Follow a binary chunkmap's ``next`` links, head first, one GET per segment."""
@@ -583,14 +628,7 @@ class _Materializer:
                     f"chunkmap chain has more than {_manifest.MAX_CHUNKMAP_SEGMENTS} segments"
                 )
             seen.add(digest)
-            body, content_type = self._store.get(self._key(key))
-            data = _s3.decode_object(
-                body,
-                content_type,
-                expected_kind="chunkmap",
-                expected_digest=digest,
-                versions=("v2",),
-            )
+            data = self._get_chunkmap_object(key, digest, binary=True)
             if not segments and len(data) != entry.head_size:
                 raise VolumeProtocolError(
                     f"head chunkmap segment is {len(data)} bytes, "

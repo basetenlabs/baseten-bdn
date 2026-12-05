@@ -145,6 +145,12 @@ def content_version(content_type: str | None, *, expected_kind: str) -> str:
     return version
 
 
+def content_kind(content_type: str | None) -> str:
+    """The ``<kind>`` of a ``<kind>.vN[+encoding]`` Content-Type."""
+    kind, _ = _split_content_type(content_type)
+    return kind.rpartition(".")[0]
+
+
 def _split_content_type(content_type: str | None) -> tuple[str, str]:
     if not content_type or not content_type.startswith(_CONTENT_TYPE_PREFIX):
         raise VolumeProtocolError(

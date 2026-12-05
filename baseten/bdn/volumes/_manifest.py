@@ -15,6 +15,7 @@ import re
 import struct
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from itertools import pairwise
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -53,10 +54,27 @@ class _Record(BaseModel):
 MANIFEST_SCHEMAS = ("v1", "v2")
 
 
+MAX_MANIFEST_SHARDS = 64
+
+
 class ManifestHeader(_Record):
     type: Literal["manifest_header"] = Field(alias="_type")
     entry_count: int = Field(ge=0)
     manifest_schema: str
+    total_size: int = Field(ge=0)
+    kind: Literal["head", "shard"] | None = Field(default=None, alias="_kind")
+    """``head`` or ``shard`` for a sharded manifest; absent for a single document."""
+    shards: int | None = Field(default=None, ge=1, le=MAX_MANIFEST_SHARDS)
+    """Head only: how many ``manifest_shard`` records follow."""
+
+
+class ManifestShardRef(_Record):
+    """A head document's pointer to one shard, in canonical path order."""
+
+    type: Literal["manifest_shard"] = Field(alias="_type")
+    digest: str = Field(pattern=DIGEST_PATTERN)
+    entry_count: int = Field(ge=1)
+    first_path: str
     total_size: int = Field(ge=0)
 
 
@@ -192,6 +210,7 @@ FileEntry = ChunkFileEntry | ChunkmapFileEntry
 PathEntry = DirectoryEntry | SymlinkEntry | ChunkFileEntry | ChunkmapFileEntry
 _ManifestRecord = Annotated[
     ManifestHeader
+    | ManifestShardRef
     | Provenance
     | DirectoryEntry
     | SymlinkEntry
@@ -287,8 +306,19 @@ def _lines(body: bytes, what: str) -> list[bytes]:
     return lines
 
 
-def parse_manifest(body: bytes) -> Manifest:
+class ManifestDocument(BaseModel):
+    """One parsed manifest object: a whole manifest, a sharded head, or one shard."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    header: ManifestHeader
+    shards: tuple[ManifestShardRef, ...]
+    entries: tuple[PathEntry, ...]
+
+
+def parse_manifest_document(body: bytes) -> ManifestDocument:
     header: ManifestHeader | None = None
+    shards: list[ManifestShardRef] = []
     entries: list[PathEntry] = []
     for number, line in enumerate(_lines(body, "manifest"), start=1):
         try:
@@ -301,6 +331,8 @@ def parse_manifest(body: bytes) -> Manifest:
             if header is not None:
                 raise VolumeProtocolError("manifest carries two headers")
             header = record
+        elif isinstance(record, ManifestShardRef):
+            shards.append(record)
         elif isinstance(record, Provenance):
             continue
         elif isinstance(record, SlabmapFileEntry):
@@ -315,6 +347,87 @@ def parse_manifest(body: bytes) -> Manifest:
         raise VolumeUnsupportedError(
             f"manifest schema {header.manifest_schema!r} is newer than this SDK reads; upgrade"
         )
+    return ManifestDocument(header=header, shards=tuple(shards), entries=tuple(entries))
+
+
+def parse_manifest(body: bytes) -> Manifest:
+    """A manifest that is one document; a sharded head or a bare shard is refused."""
+    document = parse_manifest_document(body)
+    if document.header.kind is not None or document.shards:
+        raise VolumeProtocolError(
+            f"manifest is a sharded {document.header.kind or 'document'}, not a whole manifest"
+        )
+    return Manifest(header=document.header, entries=document.entries)
+
+
+def _canonical_key(path: str) -> tuple[bytes, ...]:
+    """Canonical path order: byte order per component, so ``/`` sorts before any byte."""
+    return tuple(part.encode() for part in path.lstrip("/").split("/"))
+
+
+def check_manifest_head(head: ManifestDocument) -> tuple[ManifestShardRef, ...]:
+    """Validate a sharded head against its own header and return its shard list."""
+    header = head.header
+    if header.kind != "head" or header.shards is None:
+        raise VolumeProtocolError("manifest head header is not marked head with shards")
+    if head.entries:
+        raise VolumeProtocolError("manifest head carries entries")
+    refs = head.shards
+    if len(refs) != header.shards:
+        raise VolumeProtocolError(
+            f"manifest head counts {header.shards} shards, lists {len(refs)}"
+        )
+    if len({ref.digest for ref in refs}) != len(refs):
+        raise VolumeProtocolError("manifest head lists a shard digest twice")
+    if sum(ref.entry_count for ref in refs) != header.entry_count:
+        raise VolumeProtocolError("manifest shard entry counts do not sum to the head")
+    if sum(ref.total_size for ref in refs) != header.total_size:
+        raise VolumeProtocolError("manifest shard sizes do not sum to the head")
+    keys = [_canonical_key(ref.first_path) for ref in refs]
+    if any(a >= b for a, b in pairwise(keys)):
+        raise VolumeProtocolError("manifest shards are not in strict path order")
+    return refs
+
+
+def join_manifest_shards(
+    head: ManifestDocument, shards: Sequence[tuple[ManifestShardRef, ManifestDocument]]
+) -> Manifest:
+    """Check each fetched shard against the head's record of it and join them in order."""
+    entries: list[PathEntry] = []
+    for ref, shard in shards:
+        header = shard.header
+        if header.kind != "shard" or header.shards is not None or shard.shards:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} is not a plain shard document"
+            )
+        if header.manifest_schema != head.header.manifest_schema:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} schema differs from the head"
+            )
+        if not shard.entries or len(shard.entries) != header.entry_count:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} has {len(shard.entries)} entries, "
+                f"header counts {header.entry_count}"
+            )
+        if (header.entry_count, header.total_size) != (ref.entry_count, ref.total_size):
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} disagrees with the head's record of it"
+            )
+        if shard.entries[0].path != ref.first_path:
+            raise VolumeProtocolError(
+                f"manifest shard {ref.digest} starts at {shard.entries[0].path!r}, "
+                f"the head says {ref.first_path!r}"
+            )
+        entries.extend(shard.entries)
+    keys = [_canonical_key(entry.path) for entry in entries]
+    if any(a >= b for a, b in pairwise(keys)):
+        raise VolumeProtocolError("manifest shard entries are not in strict path order")
+    header = ManifestHeader(
+        type="manifest_header",
+        entry_count=head.header.entry_count,
+        manifest_schema=head.header.manifest_schema,
+        total_size=head.header.total_size,
+    )
     return Manifest(header=header, entries=tuple(entries))
 
 
