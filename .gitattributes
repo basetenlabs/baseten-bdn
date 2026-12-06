@@ -1,0 +1,2 @@
+# Fixtures are byte-exact (digests are asserted); keep Git from converting line endings on Windows.
+tests/fixtures/** -text

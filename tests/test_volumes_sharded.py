@@ -326,6 +326,7 @@ def test_pull_reads_a_jsonl_chunkmap_stored_as_a_chunk(tmp_path: Path) -> None:
     assert (tmp_path / "out/w.bin").read_bytes() == _DATA
 
 
+@posix_only
 def test_a_chunkmap_typed_chunk_v2_is_not_read(tmp_path: Path) -> None:
     volume = build_volume({"w.bin": File(_DATA, chunk_size=1000)})
     _retype(volume, "chunkmap.v1", "chunk.v2")
