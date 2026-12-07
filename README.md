@@ -152,8 +152,11 @@ Read and writable attachments differ in these ways:
 
 ## GPU snapshot hooks
 
-With GPU snapshots on (`runtime.gpu_snapshot.enabled: true` in the truss
-config), Baseten captures a model's container once it is up and starts later
+GPU snapshots are turned on with `runtime.gpu_snapshot.enabled: true` in the
+truss config, which needs truss 0.18.45 or later and GPU snapshots enabled for
+your organization by Baseten support. With them on, Baseten sets
+`SNAPSHOT_SERVER_SOCKET` in the model's container, captures the container once
+it is up and starts later
 replicas from that capture. `baseten.bdn.snapshot` lets the model prepare for
 the capture and pick up again after it. For example, the capture holds all of
 the GPU's memory, so a model can free what it can rebuild to make the snapshot
@@ -190,11 +193,11 @@ event loop, for code on asyncio. Both can be used as context managers, and
   must be fresh after a restore, such as secrets, connections and random
   seeds, and returns once the model can serve. A replica whose capture another
   replica took never pauses, and its resume is skipped.
-- A hook that raises is reported to Baseten as a failure, and every later
-  pause or resume in the replica fails too, since a hook that stopped halfway
-  may not be safe to run again.
-- Where GPU snapshots are off, or outside Baseten, `start()` logs one line and
-  the hooks are never called, so the same code runs everywhere.
+- A hook that raises, or runs past its time limit (below), fails the snapshot:
+  the container restarts and loads the model from scratch.
+- Where the container has no `SNAPSHOT_SERVER_SOCKET`, as with GPU snapshots
+  off or outside Baseten, `start()` logs one line and the hooks are never
+  called, so the same code runs everywhere.
 
 The capture waits until the model's health check passes. A start script that
 starts its hook server before the server it launches is fully up, such as one
@@ -213,6 +216,18 @@ with snapshot.HookServer(
 
 Start the hook server before the model server: once the health check passes,
 Baseten waits only 30 seconds for the hooks before it captures without them.
+
+Baseten bounds each step:
+
+| Step | Limit | Past the limit |
+| --- | --- | --- |
+| From the container's start until the capture can begin | 10 minutes | No snapshot; the model keeps serving |
+| `pause` | 60 seconds | The container restarts and loads the model from scratch |
+| `pause`, the capture and `resume` together | 2 minutes | The same |
+| `resume` in a restored container | 60 seconds | The same |
+
+A `resume` that reloads a large model's weights may not fit in 60 seconds, so
+free in `pause` only what comes back well within that, such as the KV cache.
 
 ## Development
 

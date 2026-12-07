@@ -1,18 +1,24 @@
 """The hook socket that Baseten's snapshot supervisor calls.
 
-Wire contract (HTTP/1.1 over the Unix socket ``SNAPSHOT_SERVER_SOCKET``, one
-request per connection; the supervisor sends ``Connection: close`` and keeps no
-pool, so no connection is open when the container is frozen):
+Wire contract, version 1 (HTTP/1.1 over the Unix socket
+``SNAPSHOT_SERVER_SOCKET``, one request per connection; the supervisor sends
+``Connection: close`` and keeps no pool, so no connection is open when the
+container is frozen):
 
-* ``GET /snapshot/ready`` answers ``204`` once the model may be captured. It is
-  a barrier, not a one-shot event: a ready request that disconnects leaves it in
-  place, and the next one waits for the same condition.
-* ``POST /snapshot/pause`` and ``POST /snapshot/resume`` answer ``204`` once the
-  hook has run, and ``500`` with the error as text when it raised.
+* ``GET /v1/snapshot/ready`` answers ``204`` once the model may be captured. It
+  is a barrier, not a one-shot event: a ready request that disconnects leaves it
+  in place, and the next one waits for the same condition.
+* ``POST /v1/snapshot/pause`` and ``POST /v1/snapshot/resume`` answer ``204``
+  once the hook has run, and ``500`` with the error as text when it raised.
 * With ``Accept: application/json``, pause and resume answer ``200`` with
   ``{"phases": [...]}``, or ``500`` with ``{"error", "phases"}``. A phase is
   ``{"phase", "start_unix_nano", "end_unix_nano", "outcome", "error_type"?}``.
 * Any other route answers ``404``, and a request that does not parse ``400``.
+
+Compatibility: headers the server does not know and any request body are
+ignored, and a route it does not serve answers ``404``. A later version adds
+routes beside these, such as ``/v2/snapshot/pause``, so a caller learns which
+versions a server speaks from that ``404``.
 """
 
 from __future__ import annotations
@@ -36,9 +42,9 @@ logger = logging.getLogger("baseten.bdn.snapshot")
 
 T = TypeVar("T")
 
-READY = ("GET", "/snapshot/ready")
-PAUSE = ("POST", "/snapshot/pause")
-RESUME = ("POST", "/snapshot/resume")
+READY = ("GET", "/v1/snapshot/ready")
+PAUSE = ("POST", "/v1/snapshot/pause")
+RESUME = ("POST", "/v1/snapshot/resume")
 
 STARTUP_TARGET_ENV = "SNAPSHOT_STARTUP_TARGET"
 STARTUP_TARGET_POLL_SEC = 0.25

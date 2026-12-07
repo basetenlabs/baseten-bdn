@@ -40,16 +40,22 @@ class AsyncHookServer:
     in every container restored from it. It undoes what ``pause`` did, redoes
     anything that must be fresh after a restore, such as secrets, connections
     and random seeds, and returns once the model can serve. A replica whose
-    capture another replica took never pauses, and its resume is skipped. A
-    hook that raises fails the attempt, and every later pause or resume fails
-    too.
+    capture another replica took never pauses, and its resume is skipped.
 
     The capture waits until the model's health check passes. With
     ``hold_capture=True`` it also waits for :meth:`ready_for_capture`.
 
-    A container runs one hook server. Where GPU snapshots are off, or outside
-    Baseten, :meth:`start` logs one line and serves nothing, so the same code
-    runs everywhere.
+    Baseten bounds each step. The capture waits up to 10 minutes from the
+    container's start; after that it is skipped and the model keeps serving.
+    ``pause`` gets 60 seconds, and pause, the capture and ``resume`` together
+    get 2 minutes. ``resume`` in a restored container gets 60 seconds. A hook
+    that raises or runs over fails the snapshot: the container restarts and
+    loads the model from scratch.
+
+    A container runs one hook server. Where the container has no
+    ``SNAPSHOT_SERVER_SOCKET``, as with GPU snapshots off or outside Baseten,
+    :meth:`start` logs one line and serves nothing, so the same code runs
+    everywhere.
     """
 
     def __init__(
@@ -69,6 +75,7 @@ class AsyncHookServer:
         self._started = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._listener: Listener | None = None
+        self._pid: int | None = None
 
     async def start(self) -> None:
         """Starts serving the hooks on the hook socket.
@@ -103,10 +110,10 @@ class AsyncHookServer:
             self._loop.call_soon_threadsafe(self._hooks.allow_capture)
 
     async def close(self) -> None:
-        """Stops serving and removes the hook socket. Calling it again changes
-        nothing."""
+        """Stops serving and removes the hook socket. Calling it again, or in a
+        process forked after :meth:`start`, changes nothing."""
         listener, self._listener = self._listener, None
-        if listener is not None:
+        if listener is not None and os.getpid() == self._pid:
             await listener.close()
 
     async def __aenter__(self) -> Self:
@@ -123,6 +130,7 @@ class AsyncHookServer:
 
     async def _listen(self, socket_path: str) -> None:
         self._loop = asyncio.get_running_loop()
+        self._pid = os.getpid()
         self._listener = await listen(socket_path, self._hooks.routes())
         logger.info("serving the snapshot hooks on %s", socket_path)
 
@@ -136,12 +144,14 @@ class HookServer:
     rest of the process. Use :class:`AsyncHookServer` for ``async def``
     functions.
 
-    ``pause`` and ``resume`` run as :class:`AsyncHookServer` describes: pause
-    once before the capture, resume after it and after each restore.
+    ``pause`` and ``resume`` run as :class:`AsyncHookServer` describes, with
+    the same time limits: pause once before the capture, resume after it and
+    after each restore.
 
-    A container runs one hook server. Where GPU snapshots are off, or outside
-    Baseten, :meth:`start` logs one line and serves nothing, so the same code
-    runs everywhere.
+    A container runs one hook server. Where the container has no
+    ``SNAPSHOT_SERVER_SOCKET``, as with GPU snapshots off or outside Baseten,
+    :meth:`start` logs one line and serves nothing, so the same code runs
+    everywhere.
     """
 
     def __init__(
@@ -165,6 +175,7 @@ class HookServer:
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
+        self._pid: int | None = None
 
     def start(self) -> None:
         """Starts serving the hooks on the hook socket, from a daemon thread.
@@ -177,6 +188,7 @@ class HookServer:
         socket_path = _socket_path_from_env()
         if socket_path is None:
             return
+        self._pid = os.getpid()
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._loop.run_forever, name="baseten-bdn-snapshot", daemon=True
@@ -195,9 +207,11 @@ class HookServer:
 
     def close(self) -> None:
         """Stops serving, removes the hook socket and stops the server thread.
-        Calling it again changes nothing."""
+        Calling it again, or in a process forked after :meth:`start`, changes
+        nothing."""
         loop, self._loop = self._loop, None
-        if loop is None or self._thread is None:
+        # A forked child has no server thread; the socket is the parent's.
+        if loop is None or self._thread is None or os.getpid() != self._pid:
             return
         try:
             asyncio.run_coroutine_threadsafe(self._server.close(), loop).result()
@@ -295,8 +309,9 @@ def _socket_path_from_env() -> str | None:
     socket_path = os.environ.get(SOCKET_ENV)
     if not socket_path:
         logger.info(
-            "GPU snapshots are off for this container, so pause and resume will "
-            "never be called"
+            "%s is not set, so the snapshot hooks are not served and pause and "
+            "resume will never be called",
+            SOCKET_ENV,
         )
         return None
     if not os.path.isabs(socket_path):
