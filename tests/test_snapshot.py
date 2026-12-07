@@ -382,14 +382,36 @@ def test_an_unknown_route_is_not_found(socket_path: str) -> None:
     recorder = Recorder()
     with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
         assert call(socket_path, "POST", "/v1/snapshot/ready")[0] == 404
-        assert call(socket_path, "GET", "/snapshot/ready")[0] == 404
-        assert call(socket_path, "POST", "/snapshot/pause")[0] == 404
+        assert call(socket_path, "POST", "/v2/snapshot/pause")[0] == 404
+        assert call(socket_path, "POST", "/snapshot/ready")[0] == 404
 
     assert recorder.calls == []
 
 
+@unix_only
+def test_the_routes_without_v1_run_the_same_hooks(socket_path: str) -> None:
+    recorder = Recorder()
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        assert call(socket_path, "GET", "/snapshot/ready", accept_json=True)[0] == 204
+        status, body = call(socket_path, "POST", "/snapshot/pause", accept_json=True)
+        assert status == 200
+        assert [phase["phase"] for phase in json.loads(body)["phases"]] == ["pause"]
+        assert call(socket_path, "POST", "/v1/snapshot/pause")[0] == 204
+        assert call(socket_path, "POST", "/snapshot/resume")[0] == 204
+
+    assert recorder.calls == ["pause", "resume"]
+
+
+def fork() -> int:
+    if sys.platform == "win32":
+        pytest.skip("needs os.fork")
+    return os.fork()
+
+
 def wait_for_child(pid: int) -> int:
     """The forked child's exit code; fails the test if it has not exited in 5 s."""
+    if sys.platform == "win32":
+        pytest.skip("needs os.fork")
     deadline = time.monotonic() + 5
     while True:
         waited, status = os.waitpid(pid, os.WNOHANG)
@@ -402,16 +424,12 @@ def wait_for_child(pid: int) -> int:
         time.sleep(0.01)
 
 
-forks = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-
-
 @unix_only
-@forks
 @pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
 def test_close_in_a_forked_child_leaves_the_parents_server(socket_path: str) -> None:
     recorder = Recorder()
     with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume) as hooks:
-        pid = os.fork()
+        pid = fork()
         if pid == 0:
             code = 1
             try:
@@ -424,7 +442,6 @@ def test_close_in_a_forked_child_leaves_the_parents_server(socket_path: str) -> 
 
 
 @unix_only
-@forks
 @pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
 async def test_async_close_in_a_forked_child_leaves_the_parents_socket(
     socket_path: str,
@@ -433,7 +450,7 @@ async def test_async_close_in_a_forked_child_leaves_the_parents_socket(
         pass
 
     async with snapshot.AsyncHookServer(pause=hook, resume=hook) as hooks:
-        pid = os.fork()
+        pid = fork()
         if pid == 0:
             code = 1
             try:

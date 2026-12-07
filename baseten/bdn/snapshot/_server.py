@@ -13,7 +13,7 @@ container is frozen):
 * With ``Accept: application/json``, pause and resume answer ``200`` with
   ``{"phases": [...]}``, or ``500`` with ``{"error", "phases"}``. A phase is
   ``{"phase", "start_unix_nano", "end_unix_nano", "outcome", "error_type"?}``.
-* Any other route answers ``404``, and a request that does not parse ``400``.
+* An unknown route answers ``404``, and a request that does not parse ``400``.
 
 Compatibility: headers the server does not know and any request body are
 ignored, and a route it does not serve answers ``404``. A later version adds
@@ -45,6 +45,11 @@ T = TypeVar("T")
 READY = ("GET", "/v1/snapshot/ready")
 PAUSE = ("POST", "/v1/snapshot/pause")
 RESUME = ("POST", "/v1/snapshot/resume")
+UNVERSIONED = {
+    ("GET", "/snapshot/ready"): READY,
+    ("POST", "/snapshot/pause"): PAUSE,
+    ("POST", "/snapshot/resume"): RESUME,
+}
 
 STARTUP_TARGET_ENV = "SNAPSHOT_STARTUP_TARGET"
 STARTUP_TARGET_POLL_SEC = 0.25
@@ -276,7 +281,8 @@ async def _answer(
 ) -> tuple[int, str | dict[str, Any]]:
     method = request.method.decode("ascii", "replace")
     path = request.target.decode("ascii", "replace")
-    route = routes.get((method, path))
+    key = UNVERSIONED.get((method, path), (method, path))
+    route = routes.get(key)
     if route is None:
         return 404, "not found"
     wants_json = any(
@@ -285,7 +291,7 @@ async def _answer(
     )
     logger.info("%s %s started", method, path)
     started = time.monotonic()
-    phases: list[Phase] | None = [] if wants_json and (method, path) != READY else None
+    phases: list[Phase] | None = [] if wants_json and key != READY else None
     token = _phases.set(phases)
     try:
         await route()
