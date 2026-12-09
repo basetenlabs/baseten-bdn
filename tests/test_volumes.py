@@ -53,6 +53,7 @@ from tests.volume_fixtures import (
     File,
     Symlink,
     Volume,
+    binary_segment,
     build_volume,
     chunk_record,
     full_key,
@@ -432,6 +433,67 @@ def test_parse_chunkmap_requires_contiguous_chunks_summing_to_the_file_size() ->
         _manifest.parse_chunkmap(jsonl([header(2), chunk(0, 5), chunk(5, 4)]), 10)
     with pytest.raises(VolumeProtocolError, match="does not match the file record"):
         _manifest.parse_chunkmap(jsonl([header(2), chunk(0, 6), chunk(6, 4)]), 11)
+
+
+def _jsonl_hole(**fields: Any) -> dict[str, Any]:
+    return {"_type": "chunk", "hole": True, "length": 4, "offset": 6, **fields}
+
+
+def _jsonl_data_chunk(offset: int, length: int, **fields: Any) -> dict[str, Any]:
+    digest = "b3:" + "ab" * 32
+    return {
+        "_type": "chunk",
+        "digest": digest,
+        "length": length,
+        "offset": offset,
+        "target": {"relative_key": relative_key(digest)},
+        **fields,
+    }
+
+
+def _hole_chunkmap(*records: dict[str, Any]) -> bytes:
+    header = {"_type": "chunkmap_header", "chunk_count": len(records), "file_size": 10}
+    return jsonl([header, *records])
+
+
+def test_parse_chunkmap_reads_hole_records_and_returns_only_data_chunks() -> None:
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), _jsonl_hole())
+    chunks = _manifest.parse_chunkmap(body, 10, sparse=True)
+    assert [(c.offset, c.length) for c in chunks] == [(0, 6)]
+
+
+def test_parse_chunkmap_hole_records_ignore_unknown_fields() -> None:
+    # A field a later writer adds to hole records must not fail released clients.
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), _jsonl_hole(future_field=1))
+    chunks = _manifest.parse_chunkmap(body, 10, sparse=True)
+    assert [(c.offset, c.length) for c in chunks] == [(0, 6)]
+
+
+def test_parse_chunkmap_holes_must_match_the_sparse_flag() -> None:
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), _jsonl_hole())
+    with pytest.raises(VolumeProtocolError, match="not marked sparse"):
+        _manifest.parse_chunkmap(body, 10)
+    plain = _hole_chunkmap(_jsonl_data_chunk(0, 10))
+    with pytest.raises(VolumeProtocolError, match="marked sparse"):
+        _manifest.parse_chunkmap(plain, 10, sparse=True)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"hole": False, "digest": None, "target": None},  # hole:false, no digest
+        {"digest": None},  # data chunk with a null digest
+        {"length": 0},  # zero-length hole
+    ],
+)
+def test_parse_chunkmap_rejects_malformed_hole_records(bad: dict[str, Any]) -> None:
+    if bad.get("hole") is False or bad == {"digest": None}:
+        record = {"_type": "chunk", "length": 4, "offset": 6, **bad}
+    else:
+        record = _jsonl_hole(**bad)
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), record)
+    with pytest.raises(VolumeProtocolError, match="off contract"):
+        _manifest.parse_chunkmap(body, 10, sparse=True)
 
 
 # --- containment and selection ----------------------------------------------
@@ -1238,3 +1300,356 @@ def test_byte_budget_admits_oversized_requests_alone() -> None:
     budget.release(50)
     with pytest.raises(ValueError):
         ByteBudget(0)
+
+
+# --- schema v2 binary chunkmap chains ---------------------------------------
+
+
+def binary_tree(**options: Any) -> dict[str, File | Dir | Symlink]:
+    data = bytes(range(1, 251)) * 10  # 2500 bytes, no zero chunk: 3 chunks of 1000
+    return {"w.bin": File(data, chunk_size=1000, binary=True, **options)}
+
+
+@posix_only
+def test_pull_reads_a_single_segment_binary_chunkmap(tmp_path: Path) -> None:
+    services = FakeServices(build_volume(binary_tree()))
+
+    result = services.client().pull(REF, tmp_path / "out")
+
+    assert (tmp_path / "out/w.bin").read_bytes() == bytes(range(1, 251)) * 10
+    assert result.bytes_written == 2500
+    assert len(services.s3_requests()) == 1 + 1 + 3  # manifest, segment, chunks
+
+
+@posix_only
+def test_pull_follows_a_binary_chunkmap_chain_one_get_per_segment(
+    tmp_path: Path,
+) -> None:
+    services = FakeServices(build_volume(binary_tree(segment_entries=2)))
+
+    services.client().pull(REF, tmp_path / "out")
+
+    assert (tmp_path / "out/w.bin").read_bytes() == bytes(range(1, 251)) * 10
+    assert len(services.s3_requests()) == 1 + 2 + 3  # manifest, 2 segments, chunks
+
+
+@posix_only
+def test_pull_writes_zeros_for_holes_without_fetching_them(tmp_path: Path) -> None:
+    data = b"a" * 1000 + bytes(1000) + b"b" * 500
+    tree: dict[str, File | Dir | Symlink] = {
+        "s.bin": File(data, chunk_size=1000, binary=True, sparse=True)
+    }
+    services = FakeServices(build_volume(tree))
+
+    services.client().pull(REF, tmp_path / "out")
+
+    assert (tmp_path / "out/s.bin").read_bytes() == data
+    assert len(services.s3_requests()) == 1 + 1 + 2  # the hole costs no GET
+
+
+@posix_only
+def test_pull_writes_zeros_for_holes_in_a_schema_v1_jsonl_chunkmap(
+    tmp_path: Path,
+) -> None:
+    data = b"a" * 1000 + bytes(1000) + b"b" * 500
+    tree: dict[str, File | Dir | Symlink] = {
+        "s.bin": File(data, chunk_size=1000, sparse=True)
+    }
+    services = FakeServices(build_volume(tree))
+
+    services.client().pull(REF, tmp_path / "out")
+
+    assert (tmp_path / "out/s.bin").read_bytes() == data
+    assert len(services.s3_requests()) == 1 + 1 + 2  # manifest, chunkmap, 2 chunks
+
+
+@posix_only
+def test_pull_follows_a_three_segment_chain(tmp_path: Path) -> None:
+    services = FakeServices(build_volume(binary_tree(segment_entries=1)))
+
+    services.client().pull(REF, tmp_path / "out")
+
+    assert (tmp_path / "out/w.bin").read_bytes() == bytes(range(1, 251)) * 10
+    assert len(services.s3_requests()) == 1 + 3 + 3  # manifest, 3 segments, chunks
+
+
+@posix_only
+def test_pull_refuses_a_chain_longer_than_the_segment_cap(tmp_path: Path) -> None:
+    data = bytes([1]) * (10 * (_manifest.MAX_CHUNKMAP_SEGMENTS + 1))
+    tree: dict[str, File | Dir | Symlink] = {
+        "w.bin": File(data, chunk_size=10, binary=True, segment_entries=1)
+    }
+    services = FakeServices(build_volume(tree))
+
+    with pytest.raises(VolumeProtocolError, match="more than 64 segments"):
+        services.client().pull(REF, tmp_path / "out")
+
+
+@posix_only
+def test_pull_refuses_a_chain_that_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A BLAKE3 cycle cannot be built, so the parser is made to report one.
+    services = FakeServices(build_volume(binary_tree()))
+    head_digest = _client_head_digest(services)
+    real = _manifest.parse_binary_segment
+    monkeypatch.setattr(
+        _manifest,
+        "parse_binary_segment",
+        lambda data: real(data).model_copy(update={"next_digest": head_digest}),
+    )
+
+    with pytest.raises(VolumeProtocolError, match="cycles back"):
+        services.client().pull(REF, tmp_path / "out")
+
+
+def _client_head_digest(services: FakeServices) -> str:
+    manifest = services.client().fetch_manifest(REF)
+    assert manifest.entries
+    key = next(
+        k for k, (_, ct) in services.volume.objects.items() if "chunkmap.v2" in ct
+    )
+    return "b3:" + key.rsplit("/", 1)[1]
+
+
+def _rewrite_manifest(volume: Any, edit: Any, content_type: str | None = None) -> None:
+    body = next(v[0] for v in volume.objects.values() if "manifest" in v[1])
+    records = [json.loads(line) for line in _s3.zstd.decompress(body).splitlines()]
+    edit(records)
+    volume.put_manifest(records, content_type)
+
+
+def _retype(volume: Any, kind: str, old: str, new: str) -> None:
+    for key, (body, content_type) in list(volume.objects.items()):
+        if kind in content_type:
+            volume.objects[key] = (body, content_type.replace(old, new))
+
+
+def test_fetch_manifest_reads_a_v2_manifest_with_file_sizes() -> None:
+    services = FakeServices(build_volume(binary_tree(segment_entries=2)))
+
+    manifest = services.client().fetch_manifest(REF)
+
+    (entry,) = [e for e in manifest.entries if e.path == "/w.bin"]
+    assert entry.size == 2500
+
+
+def test_fetch_manifest_refuses_a_v2_header_under_a_v1_content_type() -> None:
+    volume = build_volume(binary_tree())
+    _retype(volume, "manifest", "manifest.v2", "manifest.v1")
+
+    with pytest.raises(VolumeProtocolError, match="Content-Type says v1"):
+        FakeServices(volume).client().fetch_manifest(REF)
+
+
+def test_fetch_manifest_reports_a_newer_content_type_as_unsupported() -> None:
+    volume = build_volume(binary_tree())
+    _retype(volume, "manifest", "manifest.v2", "manifest.v3")
+
+    with pytest.raises(VolumeUnsupportedError, match="upgrade"):
+        FakeServices(volume).client().fetch_manifest(REF)
+
+
+def test_fetch_manifest_reports_a_newer_header_schema_as_unsupported() -> None:
+    volume = build_volume(binary_tree())
+
+    def edit(records: list[dict[str, Any]]) -> None:
+        records[0]["manifest_schema"] = "v3"
+
+    _rewrite_manifest(volume, edit)
+
+    with pytest.raises(VolumeUnsupportedError, match="newer than this SDK"):
+        FakeServices(volume).client().fetch_manifest(REF)
+
+
+@posix_only
+def test_pull_refuses_a_chunkmap_of_the_wrong_version_for_a_binary_file(
+    tmp_path: Path,
+) -> None:
+    volume = build_volume(binary_tree())
+    _retype(volume, "chunkmap.v2", "chunkmap.v2", "chunkmap.v1")
+
+    with pytest.raises(VolumeProtocolError, match="expected version v2"):
+        FakeServices(volume).client().pull(REF, tmp_path / "out")
+
+
+@posix_only
+def test_pull_reports_a_newer_chunkmap_version_as_unsupported(tmp_path: Path) -> None:
+    volume = build_volume(binary_tree())
+    _retype(volume, "chunkmap.v2", "chunkmap.v2", "chunkmap.v3")
+
+    with pytest.raises(VolumeUnsupportedError, match="upgrade"):
+        FakeServices(volume).client().pull(REF, tmp_path / "out")
+
+
+@posix_only
+def test_pull_rejects_a_binary_segment_whose_digest_is_wrong(tmp_path: Path) -> None:
+    volume = build_volume(binary_tree())
+    key, (_, content_type) = next(
+        (k, v) for k, v in volume.objects.items() if "chunkmap.v2" in v[1]
+    )
+    other = binary_segment(
+        [(0, 1000, bytes(32))],
+        chunk_size=1000,
+        total=2500,
+        continuation=False,
+        next_digest=None,
+    )
+    volume.objects[key] = (_s3.zstd.compress(other), content_type)
+
+    with pytest.raises(VolumeIntegrityError, match="does not match"):
+        FakeServices(volume).client().pull(REF, tmp_path / "out")
+
+
+@posix_only
+def test_pull_refuses_a_head_size_that_is_not_the_head_segment_length(
+    tmp_path: Path,
+) -> None:
+    volume = build_volume(binary_tree())
+
+    def edit(records: list[dict[str, Any]]) -> None:
+        for record in records:
+            if record.get("_kind") == "chunkmap":
+                record["size"] += 64
+
+    _rewrite_manifest(volume, edit)
+
+    with pytest.raises(VolumeProtocolError, match="file record says"):
+        FakeServices(volume).client().pull(REF, tmp_path / "out")
+
+
+@posix_only
+def test_pull_refuses_a_sparse_file_whose_chunkmap_has_no_holes(
+    tmp_path: Path,
+) -> None:
+    volume = build_volume(binary_tree())
+
+    def edit(records: list[dict[str, Any]]) -> None:
+        for record in records:
+            if record.get("_kind") == "chunkmap":
+                record["sparse"] = True
+
+    _rewrite_manifest(volume, edit)
+
+    with pytest.raises(VolumeProtocolError, match="no holes"):
+        FakeServices(volume).client().pull(REF, tmp_path / "out")
+
+
+def test_decode_object_gates_kind_and_version() -> None:
+    data = b"x"
+    digest = _s3.digest_of(data)
+
+    def decode(content_type: str, versions: tuple[str, ...]) -> bytes:
+        return _s3.decode_object(
+            data,
+            content_type,
+            expected_kind="manifest",
+            expected_digest=digest,
+            versions=versions,
+        )
+
+    prefix = "application/vnd.baseten.bdn."
+    assert decode(prefix + "manifest.v2", ("v1", "v2")) == data
+    with pytest.raises(VolumeProtocolError, match="expected a manifest"):
+        decode(prefix + "chunkmap.v1", ("v1",))
+    with pytest.raises(VolumeProtocolError, match="expected version v1"):
+        decode(prefix + "manifest.v0", ("v1",))
+    with pytest.raises(VolumeUnsupportedError, match="newer than this SDK"):
+        decode(prefix + "manifest.v3", ("v1", "v2"))
+
+
+def seg(entries: list[tuple[int, int, bytes | None]], **kw: Any) -> bytes:
+    return binary_segment(
+        entries,
+        chunk_size=kw.get("chunk_size", 1000),
+        total=kw.get("total", 2000),
+        continuation=kw.get("continuation", False),
+        next_digest=kw.get("next_digest"),
+    )
+
+
+_D = bytes(range(32))
+_NEXT = "b3:" + "ab" * 32
+_GOOD = seg([(0, 1000, _D), (1000, 1000, _D)])
+
+
+def _flip(data: bytes, index: int, value: int) -> bytes:
+    return data[:index] + bytes([value]) + data[index + 1 :]
+
+
+@pytest.mark.parametrize(
+    ("segments", "match"),
+    [
+        pytest.param([_flip(_GOOD, 6, 8)], "undefined flag", id="undefined-flag"),
+        pytest.param(
+            [_GOOD[:4] + (2).to_bytes(2, "little") + _GOOD[6:]],
+            "segment version 2",
+            id="segment-version",
+        ),
+        pytest.param([_flip(_GOOD, 7, 1)], "reserved", id="reserved-byte"),
+        pytest.param([_flip(_GOOD, 6, 1)], "HAS_NEXT disagrees", id="has-next-no-next"),
+        pytest.param([_flip(_GOOD, 6, 4)], "HAS_HOLES disagrees", id="has-holes-none"),
+        pytest.param([_GOOD + bytes(64)], "header counts", id="length-mismatch"),
+        pytest.param([_GOOD + bytes(8 * 1024 * 1024)], "object limit", id="oversize"),
+        pytest.param(
+            [seg([(0, 1000, _D), (1000, 1000, _D)], total=2500)],
+            "file record says 2000",
+            id="total-mismatch",
+        ),
+        pytest.param(
+            [seg([(0, 1000, _D), (1000, 1000, _D)], continuation=True)],
+            "head segment",
+            id="continuation-as-head",
+        ),
+        pytest.param(
+            [
+                seg([(0, 1000, _D)], next_digest=_NEXT),
+                seg([(1000, 1000, _D)], continuation=False),
+            ],
+            "flagged as a head",
+            id="head-as-continuation",
+        ),
+        pytest.param(
+            [
+                seg([(0, 1000, _D)], next_digest=_NEXT),
+                seg([(1000, 1000, _D)], continuation=True, chunk_size=500),
+            ],
+            "disagree on chunk_size",
+            id="chunk-size-mismatch",
+        ),
+        pytest.param(
+            [seg([(0, 1000, _D), (1000, 1500, _D)])],
+            "breaks chunk_size",
+            id="entry-over-chunk-size",
+        ),
+        pytest.param(
+            [seg([(0, 500, _D), (500, 1000, _D), (1500, 500, _D)])],
+            "short chunk before the last",
+            id="short-interior",
+        ),
+        pytest.param([seg([(0, 1000, _D)])], "sum to 1000", id="entries-short-of-file"),
+        pytest.param(
+            [
+                seg([(0, 1000, _D), (1000, 1000, _D)], next_digest=_NEXT),
+                seg([], continuation=True),
+            ],
+            "no entries",
+            id="empty-continuation",
+        ),
+    ],
+)
+def test_binary_chain_rejects_bad_segments(segments: list[bytes], match: str) -> None:
+    with pytest.raises(VolumeProtocolError, match=match):
+        parsed = [_manifest.parse_binary_segment(data) for data in segments]
+        _manifest.join_binary_chain(parsed, 2000, sparse=False)
+
+
+def test_binary_chain_requires_sparse_to_match_holes_across_the_chain() -> None:
+    dense = _manifest.parse_binary_segment(_GOOD)
+    holey = _manifest.parse_binary_segment(seg([(0, 1000, _D), (1000, 1000, None)]))
+
+    assert len(_manifest.join_binary_chain([holey], 2000, sparse=True)) == 1
+    with pytest.raises(VolumeProtocolError, match="not marked sparse"):
+        _manifest.join_binary_chain([holey], 2000, sparse=False)
+    with pytest.raises(VolumeProtocolError, match="no holes"):
+        _manifest.join_binary_chain([dense], 2000, sparse=True)
