@@ -171,6 +171,9 @@ class Listener:
         for request in list(self._requests):
             request.cancel()
         await asyncio.gather(*self._requests, return_exceptions=True)
+        # Until every connection has closed, a loop that stops leaves one whose
+        # cleanup then fails when it is garbage collected.
+        await self._server.wait_closed()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self._socket_path)
 

@@ -1,0 +1,236 @@
+"""The vLLM adapter: an endpoint plugin that gates the API server and serves
+the snapshot hooks on its event loop.
+
+From vLLM 0.26.0, vLLM loads it from the ``vllm.endpoint_plugins`` entry point
+group when ``VLLM_PLUGINS`` names it, which ``serve()`` arranges. Before
+0.26.0, ``serve()`` wraps the API server's ``build_app`` and
+``init_app_state`` to call the same two methods.
+
+The contract is vLLM v0.26.0: ``load_endpoint_plugins`` in
+vllm/plugins/__init__.py, the ``EndpointPlugin`` interface in
+vllm/plugins/endpoint_plugins/interface.py, and the awaited
+``_init_endpoint_plugins_state`` in ``init_app_state`` in
+vllm/entrypoints/openai/api_server.py. ``build_app``, which calls
+``attach_router``, runs before ``serve_http`` starts the listener, so the
+middleware can still be added, and ``init_state`` runs once the engine is up and
+before the listener starts. Also checked at v0.32.0, where ``build_app`` is in
+vllm/entrypoints/launchers/app.py and ``init_app_state`` in
+vllm/entrypoints/launchers/api_server/app_state.py.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from baseten.bdn.snapshot._hooks import AsyncHookServer
+from baseten.bdn.snapshot._server import SnapshotError, logger
+from baseten.bdn.snapshot.adapters._engine import (
+    RELEASES,
+    EngineHooks,
+    Tags,
+    mark_engine,
+    release_from_env,
+    step,
+)
+from baseten.bdn.snapshot.adapters._gate import AdmissionGate, GateMiddleware
+
+PLUGIN_NAME = "baseten_bdn_snapshot"
+_GATE = "baseten_bdn_snapshot_gate"
+_HOOKS = "baseten_bdn_snapshot_hooks"
+
+
+class VllmEngine:
+    """Drives vLLM's in-process engine client, ``AsyncLLM``."""
+
+    def __init__(self, client: Any, gate: AdmissionGate, responses: Any = None) -> None:
+        self.client = client
+        self.gate = gate
+        self.responses = responses
+        # AsyncLLM.release_kv_cache_memory first appears in v0.31.0.
+        self.discards_kv_cache = hasattr(client, "release_kv_cache_memory")
+
+    def model_location(self) -> str:
+        return self.client.vllm_config.model_config.model
+
+    def in_flight(self) -> int:
+        # A request the gate let through may not have reached the engine yet,
+        # and one that reached it is in both counts. A background Responses
+        # generation outlives its response and leaves the engine between turns
+        # (v0.26.0 vllm/entrypoints/openai/responses/serving.py:578-580), so its
+        # task is added.
+        background = (
+            0 if self.responses is None else len(self.responses.background_tasks)
+        )
+        return max(self.gate.count, _unfinished_requests(self.client)) + background
+
+    async def stop_admissions(self) -> None:
+        # pause_generation(mode="wait") lets running requests finish but has
+        # no bound, and it queues new requests instead of refusing them.
+        self.gate.closed = True
+
+    async def resume_admissions(self) -> None:
+        self.gate.closed = False
+
+    async def release_memory(self, tags: Tags) -> None:
+        # The executor returns from sleep without sleeping when it already
+        # sleeps (v0.26.0 vllm/v1/executor/abstract.py:318-321), and resume
+        # would then wake an engine it did not put to sleep. is_sleeping is
+        # also true while the scheduler is paused.
+        if await self.client.is_sleeping():
+            raise SnapshotError(
+                "the vLLM engine is already sleeping or paused: let only the "
+                "snapshot hooks put it to sleep"
+            )
+        # mode="wait" lets running requests finish, where the default aborts
+        # them; none are running after the idle wait.
+        if "weights" in tags:
+            # Level 2 drops the weights and the KV cache.
+            await step("sleep", self.client.sleep(level=2, mode="wait"))
+        elif self.discards_kv_cache:
+            # The weights stay on the GPU, so the capture holds them. Level 1
+            # would copy them to pinned host memory inside the pause, and the
+            # capture would write that copy too.
+            await step("pause_generation", self.client.pause_generation(mode="wait"))
+            await step("release_kv_cache", self.client.release_kv_cache_memory())
+        else:
+            # Before v0.31.0 level 1 is the only way to drop the KV cache.
+            await step("sleep", self.client.sleep(level=1, mode="wait"))
+
+    async def restore_memory(self, tags: Tags) -> None:
+        if "weights" in tags or not self.discards_kv_cache:
+            await step("wake_weights", self.client.wake_up(tags=["weights"]))
+        if "weights" in tags:
+            # Level 2 left the weights unfilled: reload them from the model's files.
+            await step("reload_weights", self.client.collective_rpc("reload_weights"))
+        # Waking the last sleeping tag also resumes the scheduler (v0.31.0
+        # vllm/v1/engine/core.py:957-978), including after pause_generation.
+        await step("wake_kv_cache", self.client.wake_up(tags=["kv_cache"]))
+
+
+def _unfinished_requests(client: Any) -> int:
+    """The requests the client has accepted and not finished. v0.29 has
+    ``get_num_unfinished_requests`` on AsyncLLM; v0.26 has the same count only
+    on its ``output_processor``."""
+    count = getattr(client, "get_num_unfinished_requests", None)
+    if count is None:
+        count = getattr(
+            getattr(client, "output_processor", None),
+            "get_num_unfinished_requests",
+            None,
+        )
+    if count is None:
+        raise SnapshotError("this vLLM client cannot count its running requests")
+    return count()
+
+
+def _responses_of(state: Any) -> Any:
+    """The app's Responses API object, whose background generations count as
+    running, or None when the server has none."""
+    responses = getattr(state, "openai_serving_responses", None)
+    if responses is not None and not isinstance(
+        getattr(responses, "background_tasks", None), dict
+    ):
+        raise SnapshotError(
+            "vLLM's Responses API object has no background_tasks dict, so pause "
+            "cannot wait for background generations"
+        )
+    return responses
+
+
+def _has_drafter(vllm_config: Any) -> bool:
+    """Whether speculative decoding runs a draft model. ngram sets the draft
+    config to the target's and suffix leaves it None, so neither has one."""
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    if speculative_config is None:
+        return False
+    draft = getattr(speculative_config, "draft_model_config", None)
+    return draft is not None and draft is not speculative_config.target_model_config
+
+
+def _release_keeping_the_drafter(tags: Tags, vllm_config: Any) -> Tags:
+    """kv_cache alone, with a warning, when speculative decoding runs a draft
+    model. Level 2 discards the drafter's parameters and ``reload_weights``
+    restores only the target (v0.35.0 vllm/v1/worker/gpu_worker.py,
+    ``_discardable_parameters``), so the drafter would come back empty and
+    acceptance drop to 0 with no error. ``--sleep-preserve-parameter-names
+    'draft.*'`` keeps them from v0.32.0, but the output after such a reload has
+    not been checked to match, so the weights stay."""
+    if "weights" not in tags or not _has_drafter(vllm_config):
+        return tags
+    logger.warning(
+        "release includes the weights, but speculative decoding has a draft model "
+        "that the reload would not bring back; releasing only the KV cache, so the "
+        "weights stay in memory and in the snapshot"
+    )
+    return RELEASES["kv_cache"]
+
+
+def _checked_release(tags: Tags, vllm_config: Any, args: Any) -> Tags:
+    """The release to serve, or SnapshotError for a server the hooks cannot
+    serve, which stops it before it listens."""
+    if not vllm_config.model_config.enable_sleep_mode:
+        raise SnapshotError(
+            "vLLM runs without --enable-sleep-mode, which pause needs to free GPU "
+            "memory: add it to the server's arguments"
+        )
+    # sleep(mode="wait") raises in the in-process engine (v0.26.0
+    # vllm/v1/engine/core.py:839).
+    if int(os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1")) == 0:
+        raise SnapshotError(
+            "VLLM_ENABLE_V1_MULTIPROCESSING is 0, and vLLM's in-process engine "
+            "cannot sleep"
+        )
+    api_server_count = getattr(args, "api_server_count", None) or 1
+    if api_server_count > 1:
+        raise SnapshotError(
+            f"--api-server-count is {api_server_count}: the snapshot hooks support "
+            "one API server"
+        )
+    data_parallel_size = getattr(args, "data_parallel_size", None) or 1
+    if data_parallel_size > 1:
+        raise SnapshotError(
+            f"--data-parallel-size is {data_parallel_size}: the snapshot hooks "
+            "support one engine"
+        )
+    return _release_keeping_the_drafter(tags, vllm_config)
+
+
+class EndpointPlugin:
+    """Adds no routes. It gates inference requests and serves the hooks.
+
+    It does nothing in a server that ``serve()`` did not start."""
+
+    name = PLUGIN_NAME
+    required_tasks = None
+
+    def __init__(self, tags: Tags | None) -> None:
+        self.tags = tags
+
+    def attach_router(self, app: Any) -> None:
+        if self.tags is None:
+            return
+        gate = AdmissionGate()
+        setattr(app.state, _GATE, gate)
+        app.add_middleware(GateMiddleware, gate=gate)
+
+    async def init_state(self, engine_client: Any, state: Any, args: Any) -> None:
+        # The CPU-only render server has no engine to snapshot.
+        if self.tags is None or engine_client is None:
+            return
+        # Before any refusal, so a refused server still names its engine.
+        mark_engine("vllm")
+        # A raise here propagates out of vLLM's init_app_state and stops the
+        # server before it listens.
+        tags = _checked_release(self.tags, engine_client.vllm_config, args)
+        engine = VllmEngine(engine_client, getattr(state, _GATE), _responses_of(state))
+        hooks = EngineHooks(engine, tags)
+        server = AsyncHookServer(pause=hooks.pause, resume=hooks.resume)
+        await server.start()
+        # On the app state, so the server lives as long as the app.
+        setattr(state, _HOOKS, server)
+
+
+def plugin() -> EndpointPlugin:
+    """The ``vllm.endpoint_plugins`` entry point."""
+    return EndpointPlugin(release_from_env())

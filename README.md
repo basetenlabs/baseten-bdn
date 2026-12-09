@@ -243,6 +243,42 @@ Baseten bounds each step:
 A `resume` that reloads a large model's weights may not fit in 60 seconds, so
 free in `pause` only what comes back well within that, such as the KV cache.
 
+### vLLM
+
+A custom server that runs stock vLLM gets `pause` and `resume` without writing
+them. Install `baseten-bdn` in the image, and start vLLM through
+`baseten.bdn.snapshot.adapters.vllm` with the arguments you would pass to
+`vllm serve`, plus `--enable-sleep-mode`:
+
+```yaml
+docker_server:
+  start_command: python -m baseten.bdn.snapshot.adapters.vllm Qwen/Qwen3-8B --enable-sleep-mode
+```
+
+`pause` turns new requests away with 503, waits for the running ones and frees
+vLLM's KV cache. `resume` brings the KV cache back and lets requests in again.
+To free the weights too, call `serve` from a start script:
+
+```python
+# start.py, run as: python start.py Qwen/Qwen3-8B --enable-sleep-mode
+import sys
+
+from baseten.bdn.snapshot.adapters import vllm
+
+if __name__ == "__main__":
+    vllm.serve(sys.argv[1:], release="weights,kv_cache")
+```
+
+`resume` then reloads the weights from the model's files, so they must load
+within its time limit. With speculative decoding by a draft model, only the KV
+cache is freed, since the reload would not bring the drafter back.
+
+- Supports vLLM 0.17.0 and later, with one API server and no data parallelism.
+- A server the hooks cannot serve, such as one without `--enable-sleep-mode`,
+  stops with an error before it listens.
+- Where the container has no `SNAPSHOT_SERVER_SOCKET`, vLLM runs as
+  `vllm serve` would.
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/).
