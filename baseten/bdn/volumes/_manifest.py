@@ -237,7 +237,6 @@ class ChunkmapChunk(ChunkEntry):
 class ChunkmapHole(_Record):
     """``length`` bytes of zeros at ``offset``, backed by no object."""
 
-    model_config = ConfigDict(frozen=True, populate_by_name=True, extra="forbid")
     type: Literal["chunk"] = Field(alias="_type")
     hole: Literal[True]
     length: int = Field(gt=0)

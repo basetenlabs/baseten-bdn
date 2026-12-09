@@ -458,6 +458,13 @@ def test_parse_chunkmap_reads_hole_records_and_returns_only_data_chunks() -> Non
     assert [(c.offset, c.length) for c in chunks] == [(0, 6)]
 
 
+def test_parse_chunkmap_hole_records_ignore_unknown_fields() -> None:
+    # A field a later writer adds to hole records must not fail released clients.
+    body = _hole_chunkmap(_jsonl_data_chunk(0, 6), _jsonl_hole(future_field=1))
+    chunks = _manifest.parse_chunkmap(body, 10, sparse=True)
+    assert [(c.offset, c.length) for c in chunks] == [(0, 6)]
+
+
 def test_parse_chunkmap_holes_must_match_the_sparse_flag() -> None:
     body = _hole_chunkmap(_jsonl_data_chunk(0, 6), _jsonl_hole())
     with pytest.raises(VolumeProtocolError, match="not marked sparse"):
@@ -473,8 +480,6 @@ def test_parse_chunkmap_holes_must_match_the_sparse_flag() -> None:
         {"hole": False, "digest": None, "target": None},  # hole:false, no digest
         {"digest": None},  # data chunk with a null digest
         {"length": 0},  # zero-length hole
-        {"digest": "b3:" + "ab" * 32},  # hole carrying a digest
-        {"target": {"relative_key": "x"}},  # hole carrying a target
     ],
 )
 def test_parse_chunkmap_rejects_malformed_hole_records(bad: dict[str, Any]) -> None:
