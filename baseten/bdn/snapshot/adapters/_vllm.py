@@ -32,6 +32,7 @@ from baseten.bdn.snapshot.adapters._engine import (
     Tags,
     mark_engine,
     release_from_env,
+    responses_of,
     step,
 )
 from baseten.bdn.snapshot.adapters._gate import AdmissionGate, GateMiddleware
@@ -123,20 +124,6 @@ def _unfinished_requests(client: Any) -> int:
     if count is None:
         raise SnapshotError("this vLLM client cannot count its running requests")
     return count()
-
-
-def _responses_of(state: Any) -> Any:
-    """The app's Responses API object, whose background generations count as
-    running, or None when the server has none."""
-    responses = getattr(state, "openai_serving_responses", None)
-    if responses is not None and not isinstance(
-        getattr(responses, "background_tasks", None), dict
-    ):
-        raise SnapshotError(
-            "vLLM's Responses API object has no background_tasks dict, so pause "
-            "cannot wait for background generations"
-        )
-    return responses
 
 
 def _has_drafter(vllm_config: Any) -> bool:
@@ -275,7 +262,7 @@ class EndpointPlugin:
         # A raise here propagates out of vLLM's init_app_state and stops the
         # server before it listens.
         tags = _checked_release(self.tags, engine_client.vllm_config, args)
-        engine = VllmEngine(engine_client, getattr(state, _GATE), _responses_of(state))
+        engine = VllmEngine(engine_client, getattr(state, _GATE), responses_of(state))
         hooks = EngineHooks(engine, tags)
         server = AsyncHookServer(pause=hooks.pause, resume=hooks.resume)
         await server.start()

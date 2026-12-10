@@ -42,6 +42,11 @@ Issues = "https://github.com/basetenlabs/baseten-bdn/issues"
 [project.entry-points."vllm.endpoint_plugins"]
 baseten_bdn_snapshot = "baseten.bdn.snapshot.adapters._vllm:plugin"
 
+# SGLang loads every installed plugin, and this one acts only in a server that
+# baseten.bdn.snapshot.adapters.sglang started.
+[project.entry-points."sglang.srt.plugins"]
+baseten_bdn_snapshot = "baseten.bdn.snapshot.adapters._sglang:plugin"
+
 [tool.poe.tasks]
 typecheck = "ty check"
 test = "pytest"
