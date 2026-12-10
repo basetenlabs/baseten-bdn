@@ -197,6 +197,11 @@ class Model:
 event loop, for code on asyncio. Both can be used as context managers, and
 `close()` stops serving.
 
+`HookServer` calls `pause` and `resume` from a thread of its own, so they
+cannot await an engine that runs on another event loop, such as vLLM's async
+engine inside a truss model. A truss model that serves stock vLLM uses
+`vllm.start()` (below) instead.
+
 - Run one hook server per replica, in the process that owns the engine.
   Starting a second one raises `SnapshotError`.
 - `pause` runs once, before the capture. It stops GPU work and gets the model
@@ -244,6 +249,11 @@ A `resume` that reloads a large model's weights may not fit in 60 seconds, so
 free in `pause` only what comes back well within that, such as the KV cache.
 
 ### vLLM
+
+The adapter runs inside vLLM's own server. A custom server starts that server
+from its start command or a start script, and a truss model starts it from
+`load()`. A model that builds vLLM's engine itself writes its own `pause` and
+`resume`.
 
 A custom server that runs stock vLLM gets `pause` and `resume` without writing
 them. Install `baseten-bdn` in the image, and start vLLM through
