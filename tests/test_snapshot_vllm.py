@@ -129,6 +129,8 @@ EXPECTED_CALLS: dict[tuple[tuple[str, ...], bool], list[str]] = {
 
 @pytest.fixture
 def hook_socket(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    if sys.platform == "win32":
+        pytest.skip("the hooks listen on a Unix socket")
     # Short, because macOS holds 104 bytes in a Unix socket path.
     directory = tempfile.mkdtemp(prefix="bdn-vllm-", dir="/tmp")
     path = os.path.join(directory, "hooks.sock")
