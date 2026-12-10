@@ -318,6 +318,45 @@ Pause frees only vLLM's memory, so the model itself must not use the GPU.
 - Where the container has no `SNAPSHOT_SERVER_SOCKET`, vLLM runs as
   `vllm serve` would.
 
+### SGLang
+
+The SGLang adapter works the same way: it runs inside SGLang's own server.
+Start SGLang through `baseten.bdn.snapshot.adapters.sglang` with the arguments
+you would pass to `sglang serve`, plus `--enable-memory-saver`:
+
+```yaml
+docker_server:
+  start_command: python -m baseten.bdn.snapshot.adapters.sglang --model-path Qwen/Qwen3-8B --enable-memory-saver --host 0.0.0.0
+```
+
+To free the weights too, call `serve` from a start script:
+
+```python
+# start.py, run as: python start.py --model-path Qwen/Qwen3-8B --enable-memory-saver
+import sys
+
+from baseten.bdn.snapshot.adapters import sglang
+
+if __name__ == "__main__":
+    sglang.serve(sys.argv[1:], release="weights,kv_cache")
+```
+
+A truss model starts SGLang with
+`sglang.start("--model-path Qwen/Qwen3-8B --enable-memory-saver")` and passes
+requests on with `forward`, as with vLLM.
+
+`resume` then reloads the weights from the model's files, so they must load
+within its time limit, and SGLang must be able to reload them, which not every
+checkpoint supports. With speculative decoding by a draft model, only the KV
+cache is freed.
+
+- Supports SGLang 0.5.11 and later, serving a language model over HTTP with
+  one tokenizer worker.
+- A server the hooks cannot serve, such as one without `--enable-memory-saver`
+  or in gRPC mode, stops with an error before it listens.
+- Where the container has no `SNAPSHOT_SERVER_SOCKET`, SGLang runs as
+  `sglang serve` would.
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/).

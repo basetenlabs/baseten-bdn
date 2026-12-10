@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+import os
+import shutil
+import sys
+import tempfile
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+import pytest
 
 from baseten.bdn.hotload._client import SOCKET_BASE_URL
 
@@ -68,3 +73,17 @@ class FakeTransport:
         return httpx.AsyncClient(
             transport=httpx.MockTransport(handle), base_url=SOCKET_BASE_URL
         )
+
+
+@pytest.fixture
+def hook_socket(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """SNAPSHOT_SERVER_SOCKET in a directory of its own, for an adapter's hooks."""
+    if sys.platform == "win32":
+        pytest.skip("the hooks listen on a Unix socket")
+    # Short, because macOS holds 104 bytes in a Unix socket path.
+    directory = tempfile.mkdtemp(prefix="bdn-adapter-", dir="/tmp")
+    path = os.path.join(directory, "hooks.sock")
+    monkeypatch.setenv("SNAPSHOT_SERVER_SOCKET", path)
+    monkeypatch.delenv("SNAPSHOT_STARTUP_TARGET", raising=False)
+    yield path
+    shutil.rmtree(directory, ignore_errors=True)
