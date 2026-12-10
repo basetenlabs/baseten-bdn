@@ -806,3 +806,186 @@ def test_configure_logging_shows_info_lines_only_where_nothing_else_does(
     monkeypatch.setattr(root, "handlers", [logging.NullHandler()])
     configure_logging()
     assert logger.handlers == []
+
+
+# Stands in for vLLM in the child that start() runs: it answers /health and
+# echoes what it was started with, and serves a 503 and an event stream.
+FAKE_VLLM = r"""
+import json
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+argv = sys.argv[1:]
+for index, arg in enumerate(argv):
+    if arg == "--port":
+        port = int(argv[index + 1])
+    elif arg.startswith("--port="):
+        port = int(arg.split("=", 1)[1])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send(200, "application/json", b"")
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if self.path == "/v1/echo":
+            self.send(200, "application/json", json.dumps({"argv": argv, "body": body}).encode())
+        elif self.path == "/v1/busy":
+            self.send(503, "application/json", b'{"error": "pausing"}', {"retry-after": "1"})
+        else:
+            self.send(200, "text/event-stream", b"data: 1\n\ndata: 2\n\n")
+
+    def send(self, status, content_type, payload, headers={}):
+        self.send_response(status)
+        self.send_header("content-type", content_type)
+        self.send_header("content-length", str(len(payload)))
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+time.sleep(0.2)
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"""
+
+
+@pytest.fixture
+def start_fake_vllm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Any]:
+    monkeypatch.setattr(
+        vllm_adapter,
+        "_child_command",
+        lambda release, argv: [sys.executable, "-c", FAKE_VLLM, release, *argv],
+    )
+    monkeypatch.setattr(vllm_adapter, "HEALTH_POLL_SEC", 0.05)
+    servers: list[vllm_adapter.Server] = []
+
+    def start(*args: Any, **kwargs: Any) -> vllm_adapter.Server:
+        server = vllm_adapter.start(*args, **kwargs)
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+async def test_start_runs_vllm_with_the_release_and_forwards_requests(
+    start_fake_vllm: Any,
+) -> None:
+    server = start_fake_vllm(
+        "/models/qwen --enable-sleep-mode", release="weights,kv_cache"
+    )
+    port = server.url.rsplit(":", 1)[1]
+
+    response = await server.forward("/v1/echo", {"prompt": "hi"})
+
+    assert server.running
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert json.loads(bytes(response.body)) == {
+        "argv": [
+            "weights,kv_cache",
+            "/models/qwen",
+            "--enable-sleep-mode",
+            "--port",
+            port,
+        ],
+        "body": {"prompt": "hi"},
+    }
+    server.close()
+    assert not server.running
+
+
+async def test_start_keeps_the_port_the_arguments_give(start_fake_vllm: Any) -> None:
+    port = str(vllm_adapter._free_port())
+
+    server = start_fake_vllm(["/models/qwen", f"--port={port}"])
+    response = await server.forward("/v1/echo", {})
+
+    assert server.url == f"http://127.0.0.1:{port}"
+    assert json.loads(bytes(response.body))["argv"] == [
+        "kv_cache",
+        "/models/qwen",
+        f"--port={port}",
+    ]
+
+
+async def test_forward_passes_a_503_and_its_retry_after_on(
+    start_fake_vllm: Any,
+) -> None:
+    server = start_fake_vllm("/models/qwen")
+
+    response = await server.forward("/v1/busy", {})
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "1"
+    assert json.loads(bytes(response.body)) == {"error": "pausing"}
+
+
+async def test_forward_streams_an_event_stream(start_fake_vllm: Any) -> None:
+    server = start_fake_vllm("/models/qwen")
+
+    response = await server.forward("/v1/chat/completions", {"stream": True})
+    chunks = [chunk async for chunk in response.body_iterator]
+    await response.background()
+
+    assert response.media_type == "text/event-stream"
+    assert b"".join(chunks) == b"data: 1\n\ndata: 2\n\n"
+
+
+def test_start_raises_when_vllm_exits_before_it_is_healthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        vllm_adapter,
+        "_child_command",
+        lambda release, argv: [sys.executable, "-c", "import sys; sys.exit(3)"],
+    )
+
+    with pytest.raises(RuntimeError, match="exited with code 3"):
+        vllm_adapter.start("/models/qwen")
+
+
+@pytest.mark.parametrize(
+    ("args", "release"),
+    [("/models/qwen", "weights"), ("/models/qwen --host 10.0.0.7", "kv_cache")],
+    ids=["unknown-release", "unreachable-host"],
+)
+def test_start_refuses_before_it_starts_vllm(
+    monkeypatch: pytest.MonkeyPatch, args: str, release: Any
+) -> None:
+    def no_child(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("start() ran a child process")
+
+    monkeypatch.setattr(vllm_adapter.subprocess, "Popen", no_child)
+
+    with pytest.raises(ValueError):
+        vllm_adapter.start(args, release=release)
+
+
+def test_the_child_runs_serve_with_the_release_and_the_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    served: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(
+        vllm_adapter,
+        "serve",
+        lambda argv, *, release: served.append((list(argv), release)),
+    )
+    command = vllm_adapter._child_command(
+        "weights,kv_cache", ["/models/qwen", "--port", "8000"]
+    )
+    assert command[:3] == [sys.executable, "-m", vllm_adapter._CHILD_MODULE]
+    monkeypatch.setattr(sys, "argv", [command[2], *command[3:]])
+
+    runpy.run_module(vllm_adapter._CHILD_MODULE, run_name="__main__")
+
+    assert served == [(["/models/qwen", "--port", "8000"], "weights,kv_cache")]

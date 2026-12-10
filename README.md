@@ -273,6 +273,29 @@ if __name__ == "__main__":
 within its time limit. With speculative decoding by a draft model, only the KV
 cache is freed, since the reload would not bring the drafter back.
 
+A truss model starts vLLM from `load()` with `vllm.start`, which takes the
+same arguments and `release`. It runs vLLM with the hooks in a child process
+and returns once vLLM is healthy. `forward` passes a request on to vLLM and
+returns vLLM's answer, a 503 while a capture is in progress included, and
+streams it for `"stream": true`:
+
+```python
+from baseten.bdn.snapshot.adapters import vllm
+
+
+class Model:
+    def load(self):
+        self.vllm = vllm.start("Qwen/Qwen3-8B --enable-sleep-mode")
+
+    def is_healthy(self):
+        return self.vllm.running
+
+    async def predict(self, request):
+        return await self.vllm.forward("/v1/chat/completions", request)
+```
+
+Pause frees only vLLM's memory, so the model itself must not use the GPU.
+
 - Supports vLLM 0.17.0 and later, with one API server and no data parallelism.
 - A server the hooks cannot serve, such as one without `--enable-sleep-mode`,
   stops with an error before it listens.
