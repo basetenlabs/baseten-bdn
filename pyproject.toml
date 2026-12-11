@@ -29,12 +29,18 @@ dev = [
     "pytest>=9.0.2",
     "pytest-asyncio>=1.3.0",
     "ruff>=0.15.16",
+    "starlette>=1.10.0",
     "ty>=0.0.43",
 ]
 
 [project.urls]
 Homepage = "https://github.com/basetenlabs/baseten-bdn"
 Issues = "https://github.com/basetenlabs/baseten-bdn/issues"
+
+# vLLM loads this only when VLLM_PLUGINS names it, and it acts only in a server
+# that baseten.bdn.snapshot.adapters.vllm started.
+[project.entry-points."vllm.endpoint_plugins"]
+baseten_bdn_snapshot = "baseten.bdn.snapshot.adapters._vllm:plugin"
 
 [tool.poe.tasks]
 typecheck = "ty check"

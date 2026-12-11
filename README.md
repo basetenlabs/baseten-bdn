@@ -197,6 +197,11 @@ class Model:
 event loop, for code on asyncio. Both can be used as context managers, and
 `close()` stops serving.
 
+`HookServer` calls `pause` and `resume` from a thread of its own, so they
+cannot await an engine that runs on another event loop, such as vLLM's async
+engine inside a truss model. A truss model that serves stock vLLM uses
+`vllm.start()` (below) instead.
+
 - Run one hook server per replica, in the process that owns the engine.
   Starting a second one raises `SnapshotError`.
 - `pause` runs once, before the capture. It stops GPU work and gets the model
@@ -242,6 +247,76 @@ Baseten bounds each step:
 
 A `resume` that reloads a large model's weights may not fit in 60 seconds, so
 free in `pause` only what comes back well within that, such as the KV cache.
+
+### vLLM
+
+The adapter runs inside vLLM's own server. A custom server starts that server
+from its start command or a start script, and a truss model starts it from
+`load()`. A model that builds vLLM's engine itself writes its own `pause` and
+`resume`.
+
+A custom server that runs stock vLLM gets `pause` and `resume` without writing
+them. Install `baseten-bdn` in the image, and start vLLM through
+`baseten.bdn.snapshot.adapters.vllm` with the arguments you would pass to
+`vllm serve`, plus `--enable-sleep-mode`:
+
+```yaml
+docker_server:
+  start_command: python -m baseten.bdn.snapshot.adapters.vllm Qwen/Qwen3-8B --enable-sleep-mode
+```
+
+`pause` turns new requests away with 503, waits for the running ones and frees
+vLLM's KV cache. `resume` brings the KV cache back and lets requests in again.
+A long stream or an open realtime connection holds the pause until it ends, and
+one that outlasts the pause's time limit means no snapshot is taken. The log
+says how many requests the pause still waits for.
+
+To free the weights too, call `serve` from a start script:
+
+```python
+# start.py, run as: python start.py Qwen/Qwen3-8B --enable-sleep-mode
+import sys
+
+from baseten.bdn.snapshot.adapters import vllm
+
+if __name__ == "__main__":
+    vllm.serve(sys.argv[1:], release="weights,kv_cache")
+```
+
+`resume` then reloads the weights from the model's files, so they must load
+within its time limit. With speculative decoding by a draft model, or for an
+embedding model with Sentence-Transformers Dense layers, only the KV cache is
+freed, since the reload would not bring those back.
+
+A truss model starts vLLM from `load()` with `vllm.start`, which takes the
+same arguments and `release`. It runs vLLM with the hooks in a child process
+and returns once vLLM is healthy. `forward` passes a request on to vLLM and
+returns vLLM's answer, a 503 while a capture is in progress included, and
+streams it for `"stream": true`:
+
+```python
+from baseten.bdn.snapshot.adapters import vllm
+
+
+class Model:
+    def load(self):
+        self.vllm = vllm.start("Qwen/Qwen3-8B --enable-sleep-mode")
+
+    def is_healthy(self):
+        return self.vllm.running
+
+    async def predict(self, request):
+        return await self.vllm.forward("/v1/chat/completions", request)
+```
+
+Pause frees only vLLM's memory, so the model itself must not use the GPU.
+
+- Supports vLLM 0.17.0 and later, with one API server and no data parallelism.
+- A server the hooks cannot serve, such as one without `--enable-sleep-mode`,
+  in gRPC or headless mode, or with the Rust front end, stops with an error
+  before it listens.
+- Where the container has no `SNAPSHOT_SERVER_SOCKET`, vLLM runs as
+  `vllm serve` would.
 
 ## Development
 
