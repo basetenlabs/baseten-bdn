@@ -257,13 +257,11 @@ def checked_release(tags: Tags, config: Any) -> Tags:
             "admission gate is on"
         )
     envs = importlib.import_module("sglang.srt.environ").envs
-    # The native gRPC listener (from v0.5.16, with smg_grpc_mode) takes
-    # --grpc-port or SGLANG_GRPC_PORT and serves requests past the app. Before
-    # v0.5.16 grpc_port exists but nothing serves it.
+    # The native gRPC listener serves requests past the app. A version without
+    # it ignores the port, so the refusal costs nothing there.
     grpc_env_port = getattr(envs, "SGLANG_GRPC_PORT", None)
-    if hasattr(config, "smg_grpc_mode") and (
-        config.grpc_port is not None
-        or (grpc_env_port is not None and grpc_env_port.get())
+    if getattr(config, "grpc_port", None) is not None or (
+        grpc_env_port is not None and grpc_env_port.get() is not None
     ):
         raise SnapshotError(
             "--grpc-port is set: SGLang's gRPC listener serves requests the "
