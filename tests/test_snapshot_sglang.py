@@ -450,13 +450,15 @@ def test_launch_server_refuses_a_launch_callback_that_is_there(
         _sglang.before_launch_server(*args, **call_kwargs)
 
 
-def test_a_grpc_port_before_sglang_serves_it_is_allowed(
+def test_a_grpc_port_is_refused_without_smg_grpc_mode(
     fake_sglang: SimpleNamespace,
 ) -> None:
+    # SGLang 1.0.0 has no smg_grpc_mode and still serves --grpc-port.
     config = server_args(grpc_port=30001)
     del config.smg_grpc_mode
 
-    assert _sglang.checked_release(KV, config) == KV
+    with pytest.raises(SnapshotError, match="--grpc-port"):
+        _sglang.checked_release(KV, config)
 
 
 @pytest.mark.parametrize(
