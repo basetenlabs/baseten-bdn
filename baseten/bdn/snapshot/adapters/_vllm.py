@@ -20,6 +20,7 @@ vllm/entrypoints/launchers/api_server/app_state.py.
 
 from __future__ import annotations
 
+import importlib
 import os
 from typing import Any
 
@@ -148,20 +149,45 @@ def _has_drafter(vllm_config: Any) -> bool:
     return draft is not None and draft is not speculative_config.target_model_config
 
 
-def _release_keeping_the_drafter(tags: Tags, vllm_config: Any) -> Tags:
-    """kv_cache alone, with a warning, when speculative decoding runs a draft
-    model. Level 2 discards the drafter's parameters and ``reload_weights``
-    restores only the target (v0.35.0 vllm/v1/worker/gpu_worker.py,
-    ``_discardable_parameters``), so the drafter would come back empty and
-    acceptance drop to 0 with no error. ``--sleep-preserve-parameter-names
-    'draft.*'`` keeps them from v0.32.0, but the output after such a reload has
-    not been checked to match, so the weights stay."""
-    if "weights" not in tags or not _has_drafter(vllm_config):
+def _has_st_projector(model_config: Any) -> bool:
+    """Whether a pooling model has Sentence-Transformers Dense layers. vLLM
+    loads them with the pooler from their own files, which
+    ``reload_weights`` does not read (v0.35.0
+    vllm/model_executor/models/adapters.py, ``_load_st_projector``)."""
+    if model_config.runner_type != "pooling":
+        return False
+    config = importlib.import_module("vllm.transformers_utils.config")
+    dense_modules = config.try_get_dense_modules(
+        model_config.model, revision=model_config.revision
+    )
+    return dense_modules is not None
+
+
+def _reloadable_release(tags: Tags, vllm_config: Any) -> Tags:
+    """kv_cache alone, with a warning, when the weights include parameters
+    that ``reload_weights`` would not bring back, so they would come back
+    empty with no error.
+
+    A draft model: level 2 discards the drafter's parameters and
+    ``reload_weights`` restores only the target (v0.35.0
+    vllm/v1/worker/gpu_worker.py, ``_discardable_parameters``), so acceptance
+    drops to 0. ``--sleep-preserve-parameter-names 'draft.*'`` keeps them from
+    v0.32.0, but the output after such a reload has not been checked to match,
+    so the weights stay. Sentence-Transformers Dense layers: the embeddings
+    come back NaN."""
+    if "weights" not in tags:
+        return tags
+    if _has_drafter(vllm_config):
+        kept = "speculative decoding has a draft model"
+    elif _has_st_projector(vllm_config.model_config):
+        kept = "the model has Sentence-Transformers Dense layers"
+    else:
         return tags
     logger.warning(
-        "release includes the weights, but speculative decoding has a draft model "
-        "that the reload would not bring back; releasing only the KV cache, so the "
-        "weights stay in memory and in the snapshot"
+        "release includes the weights, but %s that the reload would not bring "
+        "back; releasing only the KV cache, so the weights stay in memory and in "
+        "the snapshot",
+        kept,
     )
     return RELEASES["kv_cache"]
 
@@ -193,7 +219,7 @@ def _checked_release(tags: Tags, vllm_config: Any, args: Any) -> Tags:
             f"--data-parallel-size is {data_parallel_size}: the snapshot hooks "
             "support one engine"
         )
-    return _release_keeping_the_drafter(tags, vllm_config)
+    return _reloadable_release(tags, vllm_config)
 
 
 class EndpointPlugin:

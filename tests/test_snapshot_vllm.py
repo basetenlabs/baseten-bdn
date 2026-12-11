@@ -58,6 +58,8 @@ class FakeClient:
             model_config=SimpleNamespace(
                 enable_sleep_mode=enable_sleep_mode,
                 model="/models/qwen",
+                revision=None,
+                runner_type="generate",
             ),
             speculative_config=None,
         )
@@ -213,6 +215,39 @@ async def test_pause_waits_for_a_running_request(with_method: bool) -> None:
     await task
 
     assert client.calls[-1] == "release_kv_cache_memory"
+
+
+@pytest.mark.usefixtures("fast_idle_poll")
+async def test_a_pause_that_waits_logs_the_running_requests(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(_engine, "IDLE_LOG_SEC", 0.03)
+    client = FakeClient()
+    client.in_flight = 2
+    hooks = EngineHooks(VllmEngine(client, AdmissionGate()), KV)
+
+    with caplog.at_level(logging.INFO, logger="baseten.bdn.snapshot"):
+        task = asyncio.ensure_future(hooks.pause())
+        await asyncio.sleep(0.05)
+        client.in_flight = 1
+        await asyncio.sleep(0.05)
+        client.in_flight = 0
+        await task
+
+    waits = [r.getMessage() for r in caplog.records if "pause waits" in r.getMessage()]
+    assert waits[0] == "pause waits for running requests running=2"
+    assert waits[-1] == "pause waits for running requests running=1"
+
+
+async def test_a_pause_with_nothing_running_logs_no_wait(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hooks = EngineHooks(VllmEngine(FakeClient(), AdmissionGate()), KV)
+
+    with caplog.at_level(logging.INFO, logger="baseten.bdn.snapshot"):
+        await hooks.pause()
+
+    assert not [r for r in caplog.records if "pause waits" in r.getMessage()]
 
 
 @pytest.mark.usefixtures("fast_idle_poll")
@@ -557,6 +592,81 @@ async def test_a_weights_release_with_ngram_speculation_frees_the_weights(
     assert client.calls == ["sleep level=2 mode=wait"]
 
 
+def with_dense_modules(
+    monkeypatch: pytest.MonkeyPatch, runner_type: str, dense_modules: Any
+) -> tuple[FakeClient, list[Any]]:
+    """A client whose model vLLM's try_get_dense_modules reads as having
+    Sentence-Transformers Dense layers, or not when ``dense_modules`` is None,
+    and the models it was asked about. The config shape is
+    sentence-transformers/LaBSE's 2_Dense/config.json."""
+    looked_up: list[Any] = []
+
+    def try_get_dense_modules(model: str, revision: str | None = None) -> Any:
+        looked_up.append((model, revision))
+        return dense_modules
+
+    for name in ("vllm", "vllm.transformers_utils"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    config = ModuleType("vllm.transformers_utils.config")
+    config.__dict__["try_get_dense_modules"] = try_get_dense_modules
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils.config", config)
+    client = FakeClient()
+    client.vllm_config.model_config.runner_type = runner_type
+    return client, looked_up
+
+
+LABSE_DENSE = [
+    {
+        "in_features": 768,
+        "out_features": 768,
+        "bias": True,
+        "activation_function": "torch.nn.modules.activation.Tanh",
+        "folder": "2_Dense",
+    }
+]
+
+
+@unix_only
+async def test_a_weights_release_with_sentence_transformers_dense_layers_frees_only_the_kv_cache(
+    hook_socket: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, looked_up = with_dense_modules(monkeypatch, "pooling", LABSE_DENSE)
+    state = await started_hooks(client, WEIGHTS_AND_KV)
+    try:
+        await post(hook_socket, "/v1/snapshot/pause")
+    finally:
+        await state.baseten_bdn_snapshot_hooks.close()
+
+    assert client.calls == ["pause_generation mode=wait", "release_kv_cache_memory"]
+    assert looked_up == [("/models/qwen", None)]
+    warning = next(r for r in caplog.records if r.levelno == logging.WARNING)
+    assert "Sentence-Transformers Dense layers" in warning.getMessage()
+
+
+@pytest.mark.parametrize(
+    "runner_type, dense_modules",
+    [("pooling", None), ("generate", LABSE_DENSE)],
+    ids=["pooling-without-dense", "generate-with-dense"],
+)
+@unix_only
+async def test_a_weights_release_without_a_pooler_projector_frees_the_weights(
+    hook_socket: str,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_type: str,
+    dense_modules: Any,
+) -> None:
+    client, _ = with_dense_modules(monkeypatch, runner_type, dense_modules)
+    state = await started_hooks(client, WEIGHTS_AND_KV)
+    try:
+        await post(hook_socket, "/v1/snapshot/pause")
+    finally:
+        await state.baseten_bdn_snapshot_hooks.close()
+
+    assert client.calls == ["sleep level=2 mode=wait"]
+
+
 class FakeApiServer(ModuleType):
     """vllm.entrypoints.openai.api_server before 0.26.0, recording its calls."""
 
@@ -677,7 +787,7 @@ def test_serve_without_a_socket_runs_vllm_as_it_is(
     assert "VLLM_PLUGINS" not in os.environ
     assert RELEASE_ENV not in os.environ
     assert server.build_app == original
-    assert ran[-1][0] == ("vllm" if endpoint_plugins else "uvloop.run")
+    assert ran == [("vllm", ["vllm", "serve", "model"])]
 
 
 def test_serve_refuses_an_unknown_release_before_vllm_starts(

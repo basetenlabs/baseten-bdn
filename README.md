@@ -267,6 +267,10 @@ docker_server:
 
 `pause` turns new requests away with 503, waits for the running ones and frees
 vLLM's KV cache. `resume` brings the KV cache back and lets requests in again.
+A long stream or an open realtime connection holds the pause until it ends, and
+one that outlasts the pause's time limit means no snapshot is taken. The log
+says how many requests the pause still waits for.
+
 To free the weights too, call `serve` from a start script:
 
 ```python
@@ -280,8 +284,9 @@ if __name__ == "__main__":
 ```
 
 `resume` then reloads the weights from the model's files, so they must load
-within its time limit. With speculative decoding by a draft model, only the KV
-cache is freed, since the reload would not bring the drafter back.
+within its time limit. With speculative decoding by a draft model, or for an
+embedding model with Sentence-Transformers Dense layers, only the KV cache is
+freed, since the reload would not bring those back.
 
 A truss model starts vLLM from `load()` with `vllm.start`, which takes the
 same arguments and `release`. It runs vLLM with the hooks in a child process

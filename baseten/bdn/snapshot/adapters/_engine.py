@@ -26,6 +26,8 @@ RELEASE_ENV = "_BASETEN_BDN_SNAPSHOT_RELEASE"
 
 # How often pause checks whether the running requests have finished.
 IDLE_POLL_SEC = 0.05
+# How often a pause that waits for running requests logs how many are left.
+IDLE_LOG_SEC = 10.0
 
 
 def release_tags(release: str) -> Tags:
@@ -98,7 +100,14 @@ class EngineHooks:
 
 
 async def wait_until_idle(engine: Engine) -> None:
-    while engine.in_flight():
+    """Logs the running requests when it starts to wait and every
+    ``IDLE_LOG_SEC``, so a pause that a long stream holds past the
+    supervisor's deadline says why."""
+    next_log = time.monotonic()
+    while running := engine.in_flight():
+        if time.monotonic() >= next_log:
+            logger.info("pause waits for running requests running=%d", running)
+            next_log += IDLE_LOG_SEC
         await asyncio.sleep(IDLE_POLL_SEC)
 
 

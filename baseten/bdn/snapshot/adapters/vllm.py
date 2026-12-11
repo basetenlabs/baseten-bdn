@@ -97,18 +97,18 @@ def serve(argv: Sequence[str] | None = None, *, release: Release = "kv_cache") -
     tags = release_tags(release)
     args = list(sys.argv[1:] if argv is None else argv)
     configure_logging()
-    hooked = bool(os.environ.get(SOCKET_ENV))
-    if not hooked:
+    if not os.environ.get(SOCKET_ENV):
         logger.info(
             "%s is not set, so vLLM runs without the snapshot hooks", SOCKET_ENV
         )
+        _run_vllm_serve(args)
+        return
     if _has_endpoint_plugins():
-        if hooked:
-            os.environ[RELEASE_ENV] = release
-            _list_plugin()
+        os.environ[RELEASE_ENV] = release
+        _list_plugin()
         _run_vllm_serve(args)
     else:
-        _run_api_server(args, EndpointPlugin(tags) if hooked else None)
+        _run_api_server(args, EndpointPlugin(tags))
 
 
 def start(args: str | Sequence[str], *, release: Release = "kv_cache") -> Server:
@@ -301,7 +301,7 @@ def _run_vllm_serve(args: list[str]) -> None:
     cli.main()
 
 
-def _run_api_server(args: list[str], plugin: EndpointPlugin | None) -> None:
+def _run_api_server(args: list[str], plugin: EndpointPlugin) -> None:
     """Runs the API server as the ``__main__`` block of
     vllm/entrypoints/openai/api_server.py does (v0.17.0 :533-545, v0.22.1
     :706-718), with the plugin wrapped around ``build_app`` and
@@ -310,8 +310,7 @@ def _run_api_server(args: list[str], plugin: EndpointPlugin | None) -> None:
     asks for more."""
     uvloop = importlib.import_module("uvloop")
     api_server = importlib.import_module("vllm.entrypoints.openai.api_server")
-    if plugin is not None:
-        _install(api_server, plugin)
+    _install(api_server, plugin)
     api_server.cli_env_setup()
     parser = api_server.make_arg_parser(
         api_server.FlexibleArgumentParser(
