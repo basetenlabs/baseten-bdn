@@ -192,6 +192,32 @@ def _reloadable_release(tags: Tags, vllm_config: Any) -> Tags:
     return RELEASES["kv_cache"]
 
 
+def check_launch(args: Any) -> None:
+    """SnapshotError for a launch that runs no Python API server in this
+    process. ``vllm serve`` sends these elsewhere before it builds the app
+    (v0.35.0 vllm/entrypoints/cli/serve.py, ``ServeSubcommand.cmd``), so the
+    plugin never attaches and the server would run without the admission gate
+    or the hooks."""
+    # Before any refusal, so a refused server still names its engine.
+    mark_engine("vllm")
+    if getattr(args, "grpc", False):
+        raise SnapshotError(
+            "--grpc is set: vLLM's gRPC server serves requests without the "
+            "admission gate or the snapshot hooks"
+        )
+    if getattr(args, "headless", False) or getattr(args, "api_server_count", None) == 0:
+        raise SnapshotError(
+            "--headless or --api-server-count 0 is set: vLLM runs no API server "
+            "for the snapshot hooks"
+        )
+    envs = importlib.import_module("vllm.envs")
+    if getattr(envs, "VLLM_USE_RUST_FRONTEND", False):
+        raise SnapshotError(
+            "VLLM_USE_RUST_FRONTEND is set: vLLM's Rust front end serves requests "
+            "without the admission gate or the snapshot hooks"
+        )
+
+
 def _checked_release(tags: Tags, vllm_config: Any, args: Any) -> Tags:
     """The release to serve, or SnapshotError for a server the hooks cannot
     serve, which stops it before it listens."""

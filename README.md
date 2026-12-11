@@ -313,7 +313,8 @@ Pause frees only vLLM's memory, so the model itself must not use the GPU.
 
 - Supports vLLM 0.17.0 and later, with one API server and no data parallelism.
 - A server the hooks cannot serve, such as one without `--enable-sleep-mode`,
-  stops with an error before it listens.
+  in gRPC or headless mode, or with the Rust front end, stops with an error
+  before it listens.
 - Where the container has no `SNAPSHOT_SERVER_SOCKET`, vLLM runs as
   `vllm serve` would.
 

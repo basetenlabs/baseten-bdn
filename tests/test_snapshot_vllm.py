@@ -667,6 +667,15 @@ async def test_a_weights_release_without_a_pooler_projector_frees_the_weights(
     assert client.calls == ["sleep level=2 mode=wait"]
 
 
+def parsed_launch(argv: list[str]) -> SimpleNamespace:
+    """vLLM's argument parser, reduced to the flags check_launch reads."""
+    return SimpleNamespace(
+        grpc="--grpc" in argv,
+        headless="--headless" in argv,
+        api_server_count=0 if "--api-server-count=0" in argv else None,
+    )
+
+
 class FakeApiServer(ModuleType):
     """vllm.entrypoints.openai.api_server before 0.26.0, recording its calls."""
 
@@ -685,6 +694,7 @@ class FakeApiServer(ModuleType):
 
             def parse_args(self, argv: list[str]) -> SimpleNamespace:
                 calls.append(("parse_args", argv))
+                vars(parsed).update(vars(parsed_launch(argv)))
                 return parsed
 
         self.FlexibleArgumentParser = Parser
@@ -721,17 +731,25 @@ def fake_vllm(
         mod.__dict__.update(attributes)
         monkeypatch.setitem(sys.modules, name, mod)
 
+    class ServeSubcommand:
+        @staticmethod
+        def cmd(args: Any) -> None:
+            ran.append(("vllm", list(sys.argv)))
+
+    def main() -> None:
+        ServeSubcommand().cmd(parsed_launch(sys.argv[2:]))
+
     plugins = {"load_endpoint_plugins": object()} if endpoint_plugins else {}
     module("uvloop", run=lambda coroutine: ran.append(("uvloop.run", coroutine)))
     module("vllm")
+    module("vllm.envs")
     module("vllm.plugins", **plugins)
     module("vllm.entrypoints")
     module("vllm.entrypoints.openai", api_server=server)
     monkeypatch.setitem(sys.modules, "vllm.entrypoints.openai.api_server", server)
     module("vllm.entrypoints.cli")
-    module(
-        "vllm.entrypoints.cli.main", main=lambda: ran.append(("vllm", list(sys.argv)))
-    )
+    module("vllm.entrypoints.cli.serve", ServeSubcommand=ServeSubcommand)
+    module("vllm.entrypoints.cli.main", main=main)
     monkeypatch.setattr(sys, "argv", ["start.py"])
     monkeypatch.delenv(RELEASE_ENV, raising=False)
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
@@ -782,12 +800,47 @@ def test_serve_without_a_socket_runs_vllm_as_it_is(
     server, ran = fake_vllm(monkeypatch, endpoint_plugins=endpoint_plugins)
     original = server.build_app
 
-    vllm_adapter.serve(["model"])
+    vllm_adapter.serve(["model", "--grpc"])
 
     assert "VLLM_PLUGINS" not in os.environ
     assert RELEASE_ENV not in os.environ
     assert server.build_app == original
-    assert ran == [("vllm", ["vllm", "serve", "model"])]
+    assert ran == [("vllm", ["vllm", "serve", "model", "--grpc"])]
+
+
+@pytest.mark.parametrize(
+    "endpoint_plugins", [True, False], ids=["vllm-serve", "older-vllm"]
+)
+@pytest.mark.parametrize(
+    "flag, rust_front_end, refusal",
+    [
+        ("--grpc", False, "--grpc is set"),
+        ("--headless", False, "--headless or --api-server-count 0"),
+        ("--api-server-count=0", False, "--headless or --api-server-count 0"),
+        (None, True, "VLLM_USE_RUST_FRONTEND is set"),
+    ],
+    ids=["grpc", "headless", "no-api-server", "rust-front-end"],
+)
+def test_serve_refuses_a_launch_that_runs_no_api_server_for_the_hooks(
+    hook_socket: str,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_plugins: bool,
+    flag: str | None,
+    rust_front_end: bool,
+    refusal: str,
+) -> None:
+    _, ran = fake_vllm(monkeypatch, endpoint_plugins=endpoint_plugins)
+    if rust_front_end:
+        monkeypatch.setattr(
+            sys.modules["vllm.envs"], "VLLM_USE_RUST_FRONTEND", True, raising=False
+        )
+    argv = ["model", "--enable-sleep-mode", *([flag] if flag else [])]
+
+    with pytest.raises(snapshot.SnapshotError, match=refusal):
+        vllm_adapter.serve(argv)
+
+    assert ran == []
+    assert engine_marker(hook_socket) == "vllm"
 
 
 def test_serve_refuses_an_unknown_release_before_vllm_starts(

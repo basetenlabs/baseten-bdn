@@ -56,7 +56,11 @@ from baseten.bdn.snapshot.adapters._engine import (
     configure_logging,
     release_tags,
 )
-from baseten.bdn.snapshot.adapters._vllm import PLUGIN_NAME, EndpointPlugin
+from baseten.bdn.snapshot.adapters._vllm import (
+    PLUGIN_NAME,
+    EndpointPlugin,
+    check_launch,
+)
 
 if TYPE_CHECKING:
     from starlette.responses import Response
@@ -85,8 +89,8 @@ def serve(argv: Sequence[str] | None = None, *, release: Release = "kv_cache") -
             model's files, so it takes longer.
 
     vLLM needs ``--enable-sleep-mode``. A server the hooks cannot serve, such
-    as one without that flag or with more than one API server, stops with an
-    error before it listens. Where the container has no
+    as one without that flag, with more than one API server or in gRPC mode,
+    stops with an error before it listens. Where the container has no
     ``SNAPSHOT_SERVER_SOCKET``, as with GPU snapshots off or outside Baseten,
     the server runs as ``vllm serve`` would. Supports vLLM 0.17.0 and later.
 
@@ -106,6 +110,7 @@ def serve(argv: Sequence[str] | None = None, *, release: Release = "kv_cache") -
     if _has_endpoint_plugins():
         os.environ[RELEASE_ENV] = release
         _list_plugin()
+        _check_before_dispatch()
         _run_vllm_serve(args)
     else:
         _run_api_server(args, EndpointPlugin(tags))
@@ -295,6 +300,20 @@ def _installed_plugin_names() -> list[str]:
     return list(names)
 
 
+def _check_before_dispatch() -> None:
+    """Wraps ``ServeSubcommand.cmd``, which ``vllm serve`` calls with its parsed
+    arguments (v0.26.0 and v0.35.0 vllm/entrypoints/cli/main.py), to run
+    :func:`check_launch` before vLLM starts a server."""
+    command_module = importlib.import_module("vllm.entrypoints.cli.serve")
+    command = command_module.ServeSubcommand.cmd
+
+    def checked(args: Any) -> None:
+        check_launch(args)
+        command(args)
+
+    command_module.ServeSubcommand.cmd = staticmethod(checked)
+
+
 def _run_vllm_serve(args: list[str]) -> None:
     cli = importlib.import_module("vllm.entrypoints.cli.main")
     sys.argv = ["vllm", "serve", *args]
@@ -318,6 +337,7 @@ def _run_api_server(args: list[str], plugin: EndpointPlugin) -> None:
         )
     )
     parsed = parser.parse_args(args)
+    check_launch(parsed)
     api_server.validate_parsed_serve_args(parsed)
     # `vllm serve` takes the model as a positional argument and copies it to `model`.
     if getattr(parsed, "model_tag", None) is not None:
