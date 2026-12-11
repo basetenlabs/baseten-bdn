@@ -5,7 +5,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable
-from typing import Literal, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from baseten.bdn.snapshot._hooks import SOCKET_ENV
 from baseten.bdn.snapshot._server import SnapshotError, logger, run_phase
@@ -161,3 +161,17 @@ def configure_logging() -> None:
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     logger.propagate = False
+
+
+def responses_of(state: Any) -> Any:
+    """The app's Responses API object, whose background generations count as
+    running, or None when the server has none."""
+    responses = getattr(state, "openai_serving_responses", None)
+    if responses is not None and not isinstance(
+        getattr(responses, "background_tasks", None), dict
+    ):
+        raise SnapshotError(
+            "the server's Responses API object has no background_tasks dict, so "
+            "pause cannot wait for background generations"
+        )
+    return responses

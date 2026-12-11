@@ -5,9 +5,7 @@ import json
 import logging
 import os
 import runpy
-import shutil
 import sys
-import tempfile
 import warnings
 from collections.abc import Iterator
 from importlib.metadata import entry_points
@@ -18,7 +16,7 @@ import pytest
 
 from baseten.bdn import snapshot
 from baseten.bdn.snapshot._server import logger
-from baseten.bdn.snapshot.adapters import _engine, _vllm
+from baseten.bdn.snapshot.adapters import _engine, _launch, _vllm
 from baseten.bdn.snapshot.adapters import vllm as vllm_adapter
 from baseten.bdn.snapshot.adapters._engine import (
     RELEASE_ENV,
@@ -129,18 +127,9 @@ EXPECTED_CALLS: dict[tuple[tuple[str, ...], bool], list[str]] = {
 }
 
 
-@pytest.fixture
-def hook_socket(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    if sys.platform == "win32":
-        pytest.skip("the hooks listen on a Unix socket")
-    # Short, because macOS holds 104 bytes in a Unix socket path.
-    directory = tempfile.mkdtemp(prefix="bdn-vllm-", dir="/tmp")
-    path = os.path.join(directory, "hooks.sock")
-    monkeypatch.setenv("SNAPSHOT_SERVER_SOCKET", path)
-    monkeypatch.delenv("SNAPSHOT_STARTUP_TARGET", raising=False)
+@pytest.fixture(autouse=True)
+def multiprocessing_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
-    yield path
-    shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.fixture
@@ -1023,11 +1012,11 @@ def start_fake_vllm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[Any]:
     monkeypatch.setattr(
-        vllm_adapter,
+        _launch,
         "_child_command",
-        lambda release, argv: [sys.executable, "-c", FAKE_VLLM, release, *argv],
+        lambda engine, release, argv: [sys.executable, "-c", FAKE_VLLM, release, *argv],
     )
-    monkeypatch.setattr(vllm_adapter, "HEALTH_POLL_SEC", 0.05)
+    monkeypatch.setattr(_launch, "HEALTH_POLL_SEC", 0.05)
     servers: list[vllm_adapter.Server] = []
 
     def start(*args: Any, **kwargs: Any) -> vllm_adapter.Server:
@@ -1068,7 +1057,7 @@ async def test_start_runs_vllm_with_the_release_and_forwards_requests(
 
 
 async def test_start_keeps_the_port_the_arguments_give(start_fake_vllm: Any) -> None:
-    port = str(vllm_adapter._free_port())
+    port = str(_launch._free_port())
 
     server = start_fake_vllm(["/models/qwen", f"--port={port}"])
     response = await server.forward("/v1/echo", {})
@@ -1108,9 +1097,9 @@ def test_start_raises_when_vllm_exits_before_it_is_healthy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        vllm_adapter,
+        _launch,
         "_child_command",
-        lambda release, argv: [sys.executable, "-c", "import sys; sys.exit(3)"],
+        lambda engine, release, argv: [sys.executable, "-c", "import sys; sys.exit(3)"],
     )
 
     with pytest.raises(RuntimeError, match="exited with code 3"):
@@ -1128,7 +1117,7 @@ def test_start_refuses_before_it_starts_vllm(
     def no_child(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("start() ran a child process")
 
-    monkeypatch.setattr(vllm_adapter.subprocess, "Popen", no_child)
+    monkeypatch.setattr(_launch.subprocess, "Popen", no_child)
 
     with pytest.raises(ValueError):
         vllm_adapter.start(args, release=release)
@@ -1143,12 +1132,12 @@ def test_the_child_runs_serve_with_the_release_and_the_arguments(
         "serve",
         lambda argv, *, release: served.append((list(argv), release)),
     )
-    command = vllm_adapter._child_command(
-        "weights,kv_cache", ["/models/qwen", "--port", "8000"]
+    command = _launch._child_command(
+        "vllm", "weights,kv_cache", ["/models/qwen", "--port", "8000"]
     )
-    assert command[:3] == [sys.executable, "-m", vllm_adapter._CHILD_MODULE]
+    assert command[:4] == [sys.executable, "-m", _launch._CHILD_MODULE, "vllm"]
     monkeypatch.setattr(sys, "argv", [command[2], *command[3:]])
 
-    runpy.run_module(vllm_adapter._CHILD_MODULE, run_name="__main__")
+    runpy.run_module(_launch._CHILD_MODULE, run_name="__main__")
 
     assert served == [(["/models/qwen", "--port", "8000"], "weights,kv_cache")]
