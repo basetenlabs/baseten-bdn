@@ -30,7 +30,9 @@ requests on with :meth:`Server.forward`::
 Pause turns new requests away with 503, waits for the running ones, and frees
 vLLM's KV cache, and its weights too with ``release="weights,kv_cache"``.
 Resume brings that memory back, reloading the weights from the model's files,
-and lets requests in again.
+and lets requests in again. A server that frees memory another way, such as by
+dropping its GPU worker process, passes a :class:`CustomRelease` subclass as
+``release``.
 """
 
 from __future__ import annotations
@@ -54,37 +56,46 @@ from baseten.bdn.snapshot.adapters._engine import (
 from baseten.bdn.snapshot.adapters._launch import Server
 from baseten.bdn.snapshot.adapters._vllm import (
     PLUGIN_NAME,
+    CustomRelease,
     EndpointPlugin,
     check_launch,
+    custom_release_path,
 )
 
-__all__ = ["Server", "serve", "start"]
+__all__ = ["CustomRelease", "Server", "serve", "start"]
 
 _PLUGINS_ENV = "VLLM_PLUGINS"
 _PLUGIN_GROUP_PREFIX = "vllm."
 _ENDPOINT_PLUGIN_GROUP = "vllm.endpoint_plugins"
 
 
-def serve(argv: Sequence[str] | None = None, *, release: Release = "kv_cache") -> None:
+def serve(
+    argv: Sequence[str] | None = None,
+    *,
+    release: Release | type[CustomRelease] = "kv_cache",
+) -> None:
     """Runs ``vllm serve`` with ``argv`` and serves the snapshot hooks.
 
     Args:
         argv: The arguments of ``vllm serve``, by default this process's own.
         release: What pause frees: ``"kv_cache"``, or ``"weights,kv_cache"``
             to free the weights too. Resume then reloads the weights from the
-            model's files, so it takes longer.
+            model's files, so it takes longer. Or a :class:`CustomRelease`
+            subclass, which frees and restores memory itself.
 
-    vLLM needs ``--enable-sleep-mode``. A server the hooks cannot serve, such
-    as one without that flag, with more than one API server or in gRPC mode,
-    stops with an error before it listens. Where the container has no
+    The built-in releases need ``--enable-sleep-mode``. A server the hooks
+    cannot serve, such as one without that flag, with more than one API server
+    or in gRPC mode, stops with an error before it listens. Where the container has no
     ``SNAPSHOT_SERVER_SOCKET``, as with GPU snapshots off or outside Baseten,
     the server runs as ``vllm serve`` would. Supports vLLM 0.17.0 and later.
 
     Raises:
         ValueError: ``release`` is not one of the two values.
+        TypeError: ``release`` is a class but not a :class:`CustomRelease`
+            subclass in a module.
         baseten.bdn.snapshot.SnapshotError: The hooks cannot be served.
     """
-    tags = release_tags(release)
+    chosen = _chosen_release(release)
     args = list(sys.argv[1:] if argv is None else argv)
     configure_logging()
     if not os.environ.get(SOCKET_ENV):
@@ -94,15 +105,17 @@ def serve(argv: Sequence[str] | None = None, *, release: Release = "kv_cache") -
         _run_vllm_serve(args)
         return
     if _has_endpoint_plugins():
-        os.environ[RELEASE_ENV] = release
+        os.environ[RELEASE_ENV] = _release_value(release)
         _list_plugin()
         _check_before_dispatch()
         _run_vllm_serve(args)
     else:
-        _run_api_server(args, EndpointPlugin(tags))
+        _run_api_server(args, EndpointPlugin(chosen))
 
 
-def start(args: str | Sequence[str], *, release: Release = "kv_cache") -> Server:
+def start(
+    args: str | Sequence[str], *, release: Release | type[CustomRelease] = "kv_cache"
+) -> Server:
     """Starts vLLM with the snapshot hooks in a child process, as :func:`serve`
     runs it, and returns once vLLM answers ``/health``.
 
@@ -118,10 +131,35 @@ def start(args: str | Sequence[str], *, release: Release = "kv_cache") -> Server
     Raises:
         ValueError: ``release`` is not one of the two values, or ``--host``
             names an address other than this machine's.
+        TypeError: ``release`` is a class but not a :class:`CustomRelease`
+            subclass in a module other than ``__main__``.
         RuntimeError: vLLM exited before it answered ``/health``, for example
             because the hooks cannot be served. vLLM's log says why.
     """
-    return _launch.start("vllm", args, release)
+    value = _release_value(release)
+    if value.startswith("__main__:"):
+        raise TypeError(
+            f"{value} is defined in __main__, which vLLM's process does not run: "
+            "move the release class to a module"
+        )
+    return _launch.start("vllm", args, value)
+
+
+def _chosen_release(
+    release: Release | type[CustomRelease],
+) -> tuple[str, ...] | type[CustomRelease]:
+    if isinstance(release, str):
+        return release_tags(release)
+    custom_release_path(release)
+    return release
+
+
+def _release_value(release: Release | type[CustomRelease]) -> str:
+    """The release as RELEASE_ENV and the child's arguments carry it."""
+    if isinstance(release, str):
+        release_tags(release)
+        return release
+    return custom_release_path(release)
 
 
 def _has_endpoint_plugins() -> bool:

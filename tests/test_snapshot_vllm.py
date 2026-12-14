@@ -10,7 +10,7 @@ import warnings
 from collections.abc import Iterator
 from importlib.metadata import entry_points
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -26,6 +26,7 @@ from baseten.bdn.snapshot.adapters._engine import (
 from baseten.bdn.snapshot.adapters._gate import AdmissionGate, GateMiddleware
 from baseten.bdn.snapshot.adapters._vllm import (
     PLUGIN_NAME,
+    CustomRelease,
     EndpointPlugin,
     VllmEngine,
     plugin,
@@ -423,7 +424,7 @@ def test_the_plugin_serves_the_release_serve_chose(
 ) -> None:
     monkeypatch.setenv(RELEASE_ENV, value)
 
-    assert plugin().tags == tags
+    assert plugin().release == tags
 
 
 def test_the_plugin_refuses_a_release_serve_cannot_have_chosen(
@@ -1141,3 +1142,185 @@ def test_the_child_runs_serve_with_the_release_and_the_arguments(
     runpy.run_module(_launch._CHILD_MODULE, run_name="__main__")
 
     assert served == [(["/models/qwen", "--port", "8000"], "weights,kv_cache")]
+
+
+class RecordingRelease(CustomRelease):
+    """A release passed by class, as a server passes its own. The plugin
+    creates it, so what it records is kept on the class."""
+
+    calls: ClassVar[list[Any]] = []
+
+    def check(self, vllm_config: Any, args: Any) -> None:
+        self.calls.append(("check", vllm_config.model_config.model))
+        if getattr(args, "refuse", False):
+            raise snapshot.SnapshotError("this release cannot pause the server")
+
+    async def release(self, client: Any) -> None:
+        self.calls.append(
+            ("release", client.calls[:], round(snapshot.pause_time_left()))
+        )
+
+    async def restore(self, client: Any) -> None:
+        self.calls.append(("restore",))
+
+
+RECORDING_RELEASE_PATH = "tests.test_snapshot_vllm:RecordingRelease"
+
+
+@pytest.fixture
+def recording_release() -> Iterator[list[Any]]:
+    RecordingRelease.calls = []
+    yield RecordingRelease.calls
+
+
+@unix_only
+async def test_a_custom_release_frees_and_restores_memory_itself(
+    hook_socket: str, monkeypatch: pytest.MonkeyPatch, recording_release: list[Any]
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_HOOK_TIMEOUT_SECS", "30")
+    # Without sleep mode, which only the built-in releases need.
+    client = FakeClient(enable_sleep_mode=False)
+    state = gated_state()
+    await EndpointPlugin(RecordingRelease).init_state(
+        client, state, SimpleNamespace(api_server_count=1)
+    )
+    try:
+        status, body = await post(hook_socket, "/v1/snapshot/pause")
+        assert status == 200
+        assert [phase["phase"] for phase in body["phases"]] == [
+            "wait_idle",
+            "release",
+            "pause",
+        ]
+        assert state.baseten_bdn_snapshot_gate.closed
+
+        status, body = await post(hook_socket, "/v1/snapshot/resume")
+        assert status == 200
+        assert [phase["phase"] for phase in body["phases"]] == [
+            "restore",
+            "resume_admissions",
+            "resume",
+        ]
+        assert not state.baseten_bdn_snapshot_gate.closed
+    finally:
+        await state.baseten_bdn_snapshot_hooks.close()
+
+    assert recording_release == [
+        ("check", "/models/qwen"),
+        ("release", [], 30),
+        ("restore",),
+    ]
+    assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        ({"refuse": True}, "this release cannot pause the server"),
+        ({"api_server_count": 2}, "--api-server-count is 2"),
+    ],
+)
+@unix_only
+async def test_a_custom_release_stops_a_server_it_cannot_pause(
+    hook_socket: str,
+    recording_release: list[Any],
+    args: dict[str, Any],
+    message: str,
+) -> None:
+    state = gated_state()
+
+    with pytest.raises(snapshot.SnapshotError, match=message):
+        await EndpointPlugin(RecordingRelease).init_state(
+            FakeClient(), state, SimpleNamespace(**{"api_server_count": 1, **args})
+        )
+
+    assert not hasattr(state, "baseten_bdn_snapshot_hooks")
+    assert not os.path.exists(hook_socket)
+
+
+def test_the_plugin_creates_the_custom_release_serve_chose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(RELEASE_ENV, RECORDING_RELEASE_PATH)
+
+    assert plugin().release is RecordingRelease
+
+
+def test_the_plugin_refuses_a_path_that_names_no_custom_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(RELEASE_ENV, "tests.test_snapshot_vllm:FakeClient")
+
+    with pytest.raises(snapshot.SnapshotError, match="not a CustomRelease"):
+        plugin()
+
+
+@pytest.mark.usefixtures("hook_socket")
+def test_serve_passes_a_custom_release_to_vllm_by_its_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, ran = fake_vllm(monkeypatch, endpoint_plugins=True)
+
+    vllm_adapter.serve(["model"], release=RecordingRelease)
+
+    assert ran == [("vllm", ["vllm", "serve", "model"])]
+    assert os.environ[RELEASE_ENV] == RECORDING_RELEASE_PATH
+
+
+def local_release() -> type[CustomRelease]:
+    class Local(CustomRelease):
+        pass
+
+    return Local
+
+
+@pytest.mark.parametrize(
+    "release, message",
+    [(dict, "CustomRelease subclass"), (local_release(), "inside a function")],
+    ids=["not-a-release", "local-class"],
+)
+def test_serve_refuses_a_release_class_vllm_cannot_import(
+    monkeypatch: pytest.MonkeyPatch, release: Any, message: str
+) -> None:
+    _, ran = fake_vllm(monkeypatch, endpoint_plugins=True)
+
+    with pytest.raises(TypeError, match=message):
+        vllm_adapter.serve(["model"], release=release)
+
+    assert ran == []
+
+
+async def test_start_runs_vllm_with_a_custom_release(start_fake_vllm: Any) -> None:
+    server = start_fake_vllm("/models/qwen", release=RecordingRelease)
+
+    response = await server.forward("/v1/echo", {})
+
+    assert json.loads(bytes(response.body))["argv"][0] == RECORDING_RELEASE_PATH
+
+
+def test_start_refuses_a_release_class_in_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_child(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("start() ran a child process")
+
+    monkeypatch.setattr(_launch.subprocess, "Popen", no_child)
+    release = type("InMain", (CustomRelease,), {"__module__": "__main__"})
+
+    with pytest.raises(TypeError, match="__main__"):
+        vllm_adapter.start("/models/qwen", release=release)
+
+
+def test_the_child_runs_serve_with_a_custom_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    served: list[tuple[list[str], Any]] = []
+    monkeypatch.setattr(
+        vllm_adapter,
+        "serve",
+        lambda argv, *, release: served.append((list(argv), release)),
+    )
+    command = _launch._child_command("vllm", RECORDING_RELEASE_PATH, ["/models/qwen"])
+    monkeypatch.setattr(sys, "argv", [command[2], *command[3:]])
+
+    runpy.run_module(_launch._CHILD_MODULE, run_name="__main__")
+
+    assert served == [(["/models/qwen"], RecordingRelease)]
