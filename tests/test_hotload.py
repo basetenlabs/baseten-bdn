@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pickle
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -131,10 +131,13 @@ def test_attach_raises_when_the_attachment_is_failed() -> None:
     assert raised.value.attachment.id == ATTACHMENT_ID
 
 
-def test_attach_retries_retryable_errors_with_the_same_key() -> None:
+@pytest.mark.parametrize("policy", [None, "watch"])
+def test_attach_retries_retryable_errors_with_the_same_key(
+    policy: Literal["watch"] | None,
+) -> None:
     fake = FakeTransport([UNAVAILABLE, Reply(202, READY_ATTACHMENT)])
 
-    sync_client(fake).attach(SOURCE, target="probe")
+    sync_client(fake).attach(SOURCE, target="probe", update_policy=policy)
 
     first, second = fake.requests
     assert first.headers["idempotency-key"] == second.headers["idempotency-key"]
@@ -453,10 +456,13 @@ async def test_async_attach_and_detach() -> None:
     assert len(fake.requests[0].headers["idempotency-key"]) == 32
 
 
-async def test_async_attach_retries_retryable_errors_with_the_same_key() -> None:
+@pytest.mark.parametrize("policy", [None, "watch"])
+async def test_async_attach_retries_retryable_errors_with_the_same_key(
+    policy: Literal["watch"] | None,
+) -> None:
     fake = FakeTransport([UNAVAILABLE, Reply(202, READY_ATTACHMENT)])
 
-    await async_client(fake).attach(SOURCE, target="probe")
+    await async_client(fake).attach(SOURCE, target="probe", update_policy=policy)
 
     first, second = fake.requests
     assert first.headers["idempotency-key"] == second.headers["idempotency-key"]
@@ -1235,3 +1241,131 @@ def test_attach_does_not_wait_past_its_request_timeout(clock: list[float]) -> No
     assert raised.value.code == "CLAIM_HELD"
     assert raised.value.retry_after_sec == 86400
     assert len(fake.requests) == 1 and clock[0] == 0.0
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("source", [SOURCE, SOURCE + ":live"])
+@pytest.mark.parametrize("policy", [None, "pinned", "watch"])
+async def test_attach_update_policy_wire_contract(
+    asynchronous: bool,
+    source: str,
+    policy: Literal["pinned", "watch"] | None,
+) -> None:
+    ready = {**READY_ATTACHMENT, "source": source}
+    fake = FakeTransport([Reply(202, ready)])
+    if asynchronous:
+        attachment = await async_client(fake).attach(
+            source, target="probe", update_policy=policy
+        )
+    else:
+        attachment = sync_client(fake).attach(
+            source, target="probe", update_policy=policy
+        )
+    assert attachment == VolumeAttachment.model_validate(ready)
+    (request,) = fake.requests
+    expected = {"source": source, "target": "probe"}
+    if policy is not None:
+        expected["update_policy"] = policy
+    assert request.body == expected
+    assert request.method == "POST"
+    assert request.path == "/v1/hotload/volumes"
+    assert len(request.headers["idempotency-key"]) == 32
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"update_policy": "latest"}, "update_policy must be"),
+        ({"update_policy": ""}, "update_policy must be"),
+        ({"update_policy": False}, "update_policy must be"),
+        ({"update_policy": "watch", "mode": "writable"}, "requires mode='read'"),
+    ],
+)
+async def test_attach_rejects_invalid_update_policy_before_sending(
+    asynchronous: bool, kwargs: dict[str, Any], match: str
+) -> None:
+    fake = FakeTransport([Reply(202, READY_ATTACHMENT)])
+    with pytest.raises(ValueError, match=match):
+        if asynchronous:
+            await async_client(fake).attach(SOURCE, target="probe", **kwargs)
+        else:
+            sync_client(fake).attach(SOURCE, target="probe", **kwargs)
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_writable_attach_accepts_explicit_pinned_policy(
+    asynchronous: bool,
+) -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT)])
+    kwargs: dict[str, Any] = {
+        "target": "ckpt",
+        "mode": "writable",
+        "update_policy": "pinned",
+    }
+    if asynchronous:
+        await async_client(fake).attach(WRITABLE_SOURCE, **kwargs)
+    else:
+        sync_client(fake).attach(WRITABLE_SOURCE, **kwargs)
+    assert fake.requests[0].body == {
+        "source": WRITABLE_SOURCE,
+        "target": "ckpt",
+        "mode": "writable",
+        "update_policy": "pinned",
+    }
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_disable_watch_preserves_attachment_and_returns_final_pin(
+    asynchronous: bool,
+) -> None:
+    source = SOURCE + ":live"
+    moved = PINNED.rsplit("@", 1)[0] + "@b3:" + "b" * 64
+    fake = FakeTransport(
+        [
+            Reply(202, {**READY_ATTACHMENT, "source": source}),
+            Reply(202, {**READY_ATTACHMENT, "source": source, "pinned_source": moved}),
+        ]
+    )
+    if asynchronous:
+        client = async_client(fake)
+        watched = await client.attach(source, target="probe", update_policy="watch")
+        pinned = await client.attach(source, target="probe", update_policy="pinned")
+    else:
+        sync = sync_client(fake)
+        watched = sync.attach(source, target="probe", update_policy="watch")
+        pinned = sync.attach(source, target="probe", update_policy="pinned")
+    assert watched.id == pinned.id == ATTACHMENT_ID
+    assert watched.path == pinned.path
+    assert watched.pinned_source == PINNED
+    assert pinned.pinned_source == moved
+    assert [r.body["update_policy"] for r in fake.requests] == ["watch", "pinned"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_watch_digest_source_returns_daemon_validation_error(
+    asynchronous: bool,
+) -> None:
+    fake = FakeTransport(
+        [
+            Reply(
+                400,
+                {
+                    "code": "INVALID_UPDATE_POLICY",
+                    "message": 'update_policy "watch" requires a read attachment with a tag or head source',
+                    "retryable": False,
+                },
+            )
+        ]
+    )
+    with pytest.raises(HotLoadAPIError) as raised:
+        if asynchronous:
+            await async_client(fake).attach(
+                PINNED, target="probe", update_policy="watch"
+            )
+        else:
+            sync_client(fake).attach(PINNED, target="probe", update_policy="watch")
+    assert raised.value.code == "INVALID_UPDATE_POLICY"
+    assert not raised.value.retryable
+    assert len(fake.requests) == 1

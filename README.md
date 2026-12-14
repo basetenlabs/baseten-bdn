@@ -83,6 +83,27 @@ tag that has moved. `pinned_source` on the result says which version is being
 served. Attaching another volume, or other filters, on a held target is
 refused with `TARGET_IN_USE`.
 
+To follow tag changes automatically, attach once with `update_policy="watch"`:
+
+```python
+with HotLoadClient() as hotload:
+    adapter = hotload.attach(
+        "bdn:adapters/sql-lora:live", target="sql-lora", update_policy="watch"
+    )
+```
+
+New file opens at `adapter.path` see published updates; files already open keep
+reading their original version. This requires a daemon with tag-watch support
+and a read-only tag or head source. Writable attachments and digest-pinned
+sources cannot watch. The returned attachment is a snapshot; use
+`get_attachment(adapter.id)` to read its current `pinned_source`.
+
+To stop watching, attach again with the same source and target and
+`update_policy="pinned"`. The request waits for any pending swap and returns the
+final pin. If it fails with retryable `SWAP_IN_FLIGHT`, watching remains enabled;
+retry the disable request. Leaving `update_policy` unset omits it from the
+request and preserves the default pinned behavior.
+
 `AsyncHotLoadClient` offers the same methods as coroutines. Attachments belong
 to the pod and stay mounted after the client is closed; call `detach` to free a
 target name for another volume.
