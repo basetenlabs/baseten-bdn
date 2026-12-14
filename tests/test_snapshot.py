@@ -594,3 +594,79 @@ def test_a_malformed_request_is_refused(socket_path: str) -> None:
 
     assert status == 400
     assert recorder.calls == []
+
+
+@unix_only
+@pytest.mark.parametrize("timeout_env, expected", [("30", 30), (None, 60), ("x", 60)])
+def test_pause_time_left_counts_down_from_the_hook_timeout(
+    socket_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_env: str | None,
+    expected: int,
+) -> None:
+    if timeout_env is None:
+        monkeypatch.delenv("SNAPSHOT_HOOK_TIMEOUT_SECS", raising=False)
+    else:
+        monkeypatch.setenv("SNAPSHOT_HOOK_TIMEOUT_SECS", timeout_env)
+    seen: list[float] = []
+
+    def pause() -> None:
+        # HookServer runs this in its worker thread.
+        seen.append(snapshot.pause_time_left())
+
+    with snapshot.HookServer(pause=pause, resume=lambda: None):
+        assert call(socket_path, "POST", "/v1/snapshot/pause")[0] == 204
+
+    [left] = seen
+    assert expected - 5 < left <= expected
+
+
+@unix_only
+def test_pause_time_left_outside_a_pause_raises(socket_path: str) -> None:
+    errors: list[str] = []
+
+    def resume() -> None:
+        try:
+            snapshot.pause_time_left()
+        except snapshot.SnapshotError as error:
+            errors.append(str(error))
+
+    with pytest.raises(snapshot.SnapshotError, match="outside a pause"):
+        snapshot.pause_time_left()
+    with snapshot.HookServer(pause=lambda: None, resume=resume):
+        assert call(socket_path, "POST", "/v1/snapshot/pause")[0] == 204
+        assert call(socket_path, "POST", "/v1/snapshot/resume")[0] == 204
+
+    assert errors == ["pause_time_left() is called outside a pause"]
+
+
+PLATFORM_PIPE = "/run/snapshot-mps/pipe"
+
+
+def test_leave_mps_hides_the_platform_daemon_until_mps_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", PLATFORM_PIPE)
+    monkeypatch.delenv("SNAPSHOT_MPS_PIPE_DIRECTORY", raising=False)
+
+    snapshot.leave_mps()
+    assert "CUDA_MPS_PIPE_DIRECTORY" not in os.environ
+    with snapshot.mps_client():
+        assert os.environ["CUDA_MPS_PIPE_DIRECTORY"] == PLATFORM_PIPE
+    assert "CUDA_MPS_PIPE_DIRECTORY" not in os.environ
+
+
+@pytest.mark.parametrize("pipe_directory", ["/tmp/own-mps", None])
+def test_leave_mps_leaves_any_other_mps_alone(
+    monkeypatch: pytest.MonkeyPatch, pipe_directory: str | None
+) -> None:
+    if pipe_directory is None:
+        monkeypatch.delenv("CUDA_MPS_PIPE_DIRECTORY", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", pipe_directory)
+    monkeypatch.delenv("SNAPSHOT_MPS_PIPE_DIRECTORY", raising=False)
+
+    snapshot.leave_mps()
+    with snapshot.mps_client():
+        assert os.environ.get("CUDA_MPS_PIPE_DIRECTORY") == pipe_directory
+    assert os.environ.get("CUDA_MPS_PIPE_DIRECTORY") == pipe_directory
