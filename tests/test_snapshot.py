@@ -292,6 +292,103 @@ def test_a_socket_another_process_serves_is_left_alone(socket_path: str) -> None
 
 
 @unix_only
+def test_each_engine_process_serves_its_own_socket(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_ENGINE_COUNT", "3")
+    engines = [Recorder() for _ in range(3)]
+    with contextlib.ExitStack() as stack:
+        for engine in engines:
+            stack.enter_context(
+                snapshot.HookServer(pause=engine.pause, resume=engine.resume)
+            )
+        fourth = snapshot.HookServer(pause=engines[0].pause, resume=engines[0].resume)
+        with pytest.raises(snapshot.SnapshotError, match="SNAPSHOT_ENGINE_COUNT=3"):
+            fourth.start()
+
+        assert call(f"{socket_path}.engine2", "POST", "/v1/snapshot/pause")[0] == 204
+        assert call(socket_path, "POST", "/v1/snapshot/pause")[0] == 204
+
+        assert [engine.calls for engine in engines] == [["pause"], [], ["pause"]]
+    assert not os.path.exists(f"{socket_path}.engine1")
+
+
+@unix_only
+def test_engine_processes_that_start_together_take_different_sockets(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_ENGINE_COUNT", "4")
+    engines = [Recorder() for _ in range(4)]
+    servers = [
+        snapshot.HookServer(pause=engine.pause, resume=engine.resume)
+        for engine in engines
+    ]
+    threads = [threading.Thread(target=server.start) for server in servers]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        paths = [socket_path] + [f"{socket_path}.engine{n}" for n in range(1, 4)]
+        for path in paths:
+            assert call(path, "POST", "/v1/snapshot/pause")[0] == 204
+
+        assert [engine.calls for engine in engines] == [["pause"]] * 4
+    finally:
+        for server in servers:
+            server.close()
+
+
+@unix_only
+def test_an_engine_socket_left_by_an_exited_process_is_replaced(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_ENGINE_COUNT", "2")
+    with unix_socket() as stale:
+        stale.bind(f"{socket_path}.engine1")
+    first, second = Recorder(), Recorder()
+    with (
+        snapshot.HookServer(pause=first.pause, resume=first.resume),
+        snapshot.HookServer(pause=second.pause, resume=second.resume),
+    ):
+        assert call(f"{socket_path}.engine1", "POST", "/v1/snapshot/pause")[0] == 204
+        assert second.calls == ["pause"]
+
+
+@unix_only
+@pytest.mark.parametrize("value", ["0", "two"])
+def test_an_engine_count_that_is_not_a_positive_integer_fails(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_ENGINE_COUNT", value)
+    recorder = Recorder()
+    with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
+        second = snapshot.HookServer(pause=recorder.pause, resume=recorder.resume)
+        with pytest.raises(snapshot.SnapshotError, match="positive integer"):
+            second.start()
+
+
+@unix_only
+def test_a_start_lock_held_too_long_fails(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("needs flock")
+    import fcntl
+
+    from baseten.bdn.snapshot import _server
+
+    monkeypatch.setattr(_server, "START_LOCK_WAIT_SEC", 0.2)
+    recorder = Recorder()
+    hooks = snapshot.HookServer(pause=recorder.pause, resume=recorder.resume)
+    with open(f"{socket_path}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(snapshot.SnapshotError, match="held"):
+            hooks.start()
+    assert not os.path.exists(socket_path)
+
+
+@unix_only
 def test_a_socket_file_left_by_an_exited_process_is_replaced(socket_path: str) -> None:
     with unix_socket() as stale:
         stale.bind(socket_path)
