@@ -347,8 +347,9 @@ requests on with `forward`, as with vLLM.
 
 `resume` then reloads the weights from the model's files, so they must load
 within its time limit, and SGLang must be able to reload them, which not every
-checkpoint supports. With speculative decoding by a draft model, only the KV
-cache is freed.
+checkpoint supports. Only the KV cache is freed with speculative decoding by a
+draft model, with `--delete-ckpt-after-loading`, and for a ModelOpt or AutoRound
+int8 checkpoint, which SGLang cannot reload.
 
 - Supports SGLang 0.5.11 and later, serving a language model over HTTP with
   one tokenizer worker.

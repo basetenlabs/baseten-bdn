@@ -46,6 +46,7 @@ class FakeManager:
         self.calls: list[str] = []
         self.model_path = "/models/qwen"
         self.served_model_name = "qwen"
+        self.model_config = SimpleNamespace(quantization=None)
         self.busy_flushes = busy_flushes
         self.reload_result = reload_result
 
@@ -154,6 +155,7 @@ def fake_sglang(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         "sglang.srt.entrypoints.http_server",
         app=fake.app,
         get_global_state=lambda: fake.state,
+        _start_native_grpc_server_for_runtime=lambda **kwargs: None,
     )
     module(
         "sglang.srt.plugins.hook_registry",
@@ -192,6 +194,7 @@ def server_args(**overrides: Any) -> SimpleNamespace:
         "use_ray": False,
         "weight_cache_mode": "off",
         "speculative_algorithm": None,
+        "delete_ckpt_after_loading": False,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -461,6 +464,32 @@ def test_a_grpc_port_is_refused_without_smg_grpc_mode(
         _sglang.checked_release(KV, config)
 
 
+def test_launch_server_lets_a_grpc_port_through_before_the_native_listener(
+    fake_sglang: SimpleNamespace, hook_socket: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # v0.5.11 to v0.5.15 set grpc_port to --port + 10000 and never listen on it.
+    monkeypatch.setenv(RELEASE_ENV, "kv_cache")
+    monkeypatch.delattr(
+        sys.modules["sglang.srt.entrypoints.http_server"],
+        "_start_native_grpc_server_for_runtime",
+    )
+
+    _sglang.before_launch_server(server_args(grpc_port=40000))
+
+    assert len(fake_sglang.app.middleware) == 1
+
+
+def test_a_weights_release_that_deletes_its_checkpoint_frees_only_the_kv_cache(
+    fake_sglang: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = server_args(delete_ckpt_after_loading=True)
+
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.snapshot"):
+        assert _sglang.checked_release(WEIGHTS_AND_KV, config) == KV
+
+    assert "--delete-ckpt-after-loading" in caplog.text
+
+
 @pytest.mark.parametrize(
     "algorithm", ["EAGLE", "EAGLE3", "NEXTN", "STANDALONE", "DFLASH"]
 )
@@ -550,6 +579,46 @@ def test_launch_callback_serves_the_hooks_on_the_server_loop(
 
     assert fake_sglang.killed == []
     assert manager.calls == PAUSE_KV
+
+
+@pytest.mark.parametrize(
+    "quantization, pause_calls",
+    [
+        ("modelopt", PAUSE_KV),
+        ("modelopt_fp8", PAUSE_KV),
+        ("modelopt_fp4", PAUSE_KV),
+        ("auto-round-int8", PAUSE_KV),
+        ("fp8", PAUSE_WEIGHTS),
+        (None, PAUSE_WEIGHTS),
+    ],
+)
+def test_launch_callback_keeps_the_weights_the_reload_cannot_load(
+    fake_sglang: SimpleNamespace,
+    hook_socket: str,
+    quantization: str | None,
+    pause_calls: list[str],
+) -> None:
+    # ModelConfig sets quantization from the checkpoint's config when
+    # --quantization does not name it (v1.0.0 configs/model_config.py).
+    manager = fake_sglang.state.tokenizer_manager
+    manager.model_config.quantization = quantization
+    with running_loop() as loop:
+        callback = _sglang.launch_callback(
+            WEIGHTS_AND_KV, AdmissionGate(), server_loop_of(loop)
+        )
+
+        callback()
+
+        server = manager.baseten_bdn_snapshot_hooks
+        try:
+            status, _ = call(
+                hook_socket, "POST", "/v1/snapshot/pause", accept_json=True
+            )
+            assert status == 200
+        finally:
+            asyncio.run_coroutine_threadsafe(server.close(), loop).result()
+
+    assert manager.calls == pause_calls
 
 
 @pytest.mark.parametrize(

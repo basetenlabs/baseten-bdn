@@ -66,6 +66,16 @@ _OTHER_SERVERS = (
     ("use_ray", "--use-ray"),
 )
 _NO_DRAFT_MODEL = ("NGRAM", "NONE")
+# Quantizations whose checkpoints get_model_loader loads with a loader other
+# than DefaultModelLoader, which update_weights_from_disk refuses (v1.0.0
+# model_loader/loader.py, model_runner_components/weight_updater.py).
+_OTHER_LOADER_QUANTIZATIONS = (
+    "modelopt",
+    "modelopt_fp8",
+    "modelopt_fp4",
+    "modelopt_mixed",
+    "auto-round-int8",
+)
 _HOOKS = "baseten_bdn_snapshot_hooks"
 
 
@@ -257,11 +267,13 @@ def checked_release(tags: Tags, config: Any) -> Tags:
             "admission gate is on"
         )
     envs = importlib.import_module("sglang.srt.environ").envs
-    # The native gRPC listener serves requests past the app. A version without
-    # it ignores the port, so the refusal costs nothing there.
+    http_server = importlib.import_module("sglang.srt.entrypoints.http_server")
+    # The native gRPC listener, from v0.5.16, serves requests past the app.
+    # Before it, grpc_port is always set and nothing listens on it.
     grpc_env_port = getattr(envs, "SGLANG_GRPC_PORT", None)
-    if getattr(config, "grpc_port", None) is not None or (
-        grpc_env_port is not None and grpc_env_port.get() is not None
+    if hasattr(http_server, "_start_native_grpc_server_for_runtime") and (
+        getattr(config, "grpc_port", None) is not None
+        or (grpc_env_port is not None and grpc_env_port.get() is not None)
     ):
         raise SnapshotError(
             "--grpc-port is set: SGLang's gRPC listener serves requests the "
@@ -287,14 +299,47 @@ def checked_release(tags: Tags, config: Any) -> Tags:
             "SGLang runs without --enable-memory-saver, which pause needs to free "
             "GPU memory: add it to the server's arguments"
         )
-    if "weights" in tags and _has_draft_model(config):
-        logger.warning(
-            "release includes the weights, but speculative decoding has a draft "
-            "model that the reload would not bring back; releasing only the KV "
-            "cache, so the weights stay in memory and in the snapshot"
+    return _reloadable_release(tags, config)
+
+
+def _reloadable_release(tags: Tags, config: Any) -> Tags:
+    """kv_cache alone, with a warning, when the server arguments show that the
+    reload could not bring the weights back. With --delete-ckpt-after-loading,
+    SGLang deletes the checkpoint before it calls launch_callback (v0.5.11 and
+    v1.0.0 http_server.py)."""
+    if "weights" not in tags:
+        return tags
+    if _has_draft_model(config):
+        return _kv_cache_only(
+            "speculative decoding has a draft model that the reload would not "
+            "bring back"
         )
-        return RELEASES["kv_cache"]
+    if config.delete_ckpt_after_loading:
+        return _kv_cache_only(
+            "--delete-ckpt-after-loading deletes the files the reload reads"
+        )
     return tags
+
+
+def _loadable_release(tags: Tags, model_config: Any) -> Tags:
+    """kv_cache alone, with a warning, when the reload refuses the loader for
+    the model's quantization. ``model_config`` has the quantization the
+    checkpoint declares, which the server arguments need not name."""
+    quantization = model_config.quantization
+    if "weights" in tags and quantization in _OTHER_LOADER_QUANTIZATIONS:
+        return _kv_cache_only(
+            f"SGLang loads a {quantization} checkpoint with a loader the reload refuses"
+        )
+    return tags
+
+
+def _kv_cache_only(reason: str) -> Tags:
+    logger.warning(
+        "release includes the weights, but %s; releasing only the KV cache, so "
+        "the weights stay in memory and in the snapshot",
+        reason,
+    )
+    return RELEASES["kv_cache"]
 
 
 def _has_draft_model(config: Any) -> bool:
@@ -353,6 +398,7 @@ def start_hooks(
     manager = getattr(http_server.get_global_state(), "tokenizer_manager", None)
     if manager is None:
         raise SnapshotError("this SGLang process has no tokenizer manager")
+    tags = _loadable_release(tags, manager.model_config)
     responses = responses_of(http_server.app.state)
     try:
         loop = server_loop.result(timeout=START_TIMEOUT_SEC)
