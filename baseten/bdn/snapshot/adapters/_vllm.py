@@ -55,6 +55,9 @@ class CustomRelease:
 
     Pause still turns new requests away and waits for the running ones before
     :meth:`release`, and resume lets requests in again after :meth:`restore`.
+    Before :meth:`release`, pause also clears vLLM's prefix, multimodal and
+    encoder caches, as vLLM's sleep does, since they describe GPU memory a
+    release may free.
     Both get vLLM's engine client, ``AsyncLLM``, whose ``collective_rpc``
     reaches the executor; a server can run its own executor with
     ``--distributed-executor-backend``.
@@ -147,6 +150,7 @@ class VllmEngine:
 
     async def release_memory(self, tags: Tags) -> None:
         if self.custom is not None:
+            await self.clear_caches()
             await step("release", self.custom.release(self.client))
             return
         # The executor returns from sleep without sleeping when it already
@@ -172,6 +176,17 @@ class VllmEngine:
         else:
             # Before v0.31.0 level 1 is the only way to drop the KV cache.
             await step("sleep", self.client.sleep(level=1, mode="wait"))
+
+    async def clear_caches(self) -> None:
+        """Clears what the engine core keeps about the KV cache and the
+        encoder outputs, which a custom release may free: a prefix-cache hit
+        after resume would otherwise read KV blocks nothing wrote. vLLM's sleep
+        clears the same caches (v0.26.0 vllm/v1/engine/core.py:847)."""
+        # False when requests still run (v0.26.0 vllm/v1/engine/async_llm.py:921).
+        if not await step("reset_prefix_cache", self.client.reset_prefix_cache()):
+            raise SnapshotError("vLLM did not reset its prefix cache")
+        await step("reset_mm_cache", self.client.reset_mm_cache())
+        await step("reset_encoder_cache", self.client.reset_encoder_cache())
 
     async def restore_memory(self, tags: Tags) -> None:
         if self.custom is not None:

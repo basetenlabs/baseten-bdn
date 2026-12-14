@@ -52,6 +52,7 @@ class FakeClient:
     ) -> None:
         self.calls: list[str] = []
         self.in_flight = 0
+        self.prefix_cache_resets = True
         self.sleeping = False
         self.vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
@@ -88,6 +89,16 @@ class FakeClient:
 
     async def collective_rpc(self, method: str) -> None:
         self.calls.append(f"collective_rpc {method}")
+
+    async def reset_prefix_cache(self) -> bool:
+        self.calls.append("reset_prefix_cache")
+        return self.prefix_cache_resets
+
+    async def reset_mm_cache(self) -> None:
+        self.calls.append("reset_mm_cache")
+
+    async def reset_encoder_cache(self) -> None:
+        self.calls.append("reset_encoder_cache")
 
 
 class FakeApp:
@@ -1189,6 +1200,9 @@ async def test_a_custom_release_frees_and_restores_memory_itself(
         assert status == 200
         assert [phase["phase"] for phase in body["phases"]] == [
             "wait_idle",
+            "reset_prefix_cache",
+            "reset_mm_cache",
+            "reset_encoder_cache",
             "release",
             "pause",
         ]
@@ -1205,12 +1219,33 @@ async def test_a_custom_release_frees_and_restores_memory_itself(
     finally:
         await state.baseten_bdn_snapshot_hooks.close()
 
+    caches = ["reset_prefix_cache", "reset_mm_cache", "reset_encoder_cache"]
     assert recording_release == [
         ("check", "/models/qwen"),
-        ("release", [], 30),
+        ("release", caches, 30),
         ("restore",),
     ]
-    assert client.calls == []
+    assert client.calls == caches
+
+
+@unix_only
+async def test_a_custom_release_is_not_called_when_the_prefix_cache_stays(
+    hook_socket: str, recording_release: list[Any]
+) -> None:
+    client = FakeClient()
+    client.prefix_cache_resets = False
+    state = gated_state()
+    await EndpointPlugin(RecordingRelease).init_state(
+        client, state, SimpleNamespace(api_server_count=1)
+    )
+    try:
+        status, body = await post(hook_socket, "/v1/snapshot/pause")
+    finally:
+        await state.baseten_bdn_snapshot_hooks.close()
+
+    assert status == 500
+    assert "did not reset its prefix cache" in json.dumps(body)
+    assert recording_release == [("check", "/models/qwen")]
 
 
 @pytest.mark.parametrize(
