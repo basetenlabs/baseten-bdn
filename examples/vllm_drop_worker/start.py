@@ -11,10 +11,13 @@ import gpu_facts
 
 from baseten.bdn import snapshot
 
-# Before vLLM is imported: only the worker may use CUDA, and so be an MPS
-# client. The engine core, forked from this process, inherits all of this.
-snapshot.leave_mps()
-os.environ[gpu_facts.FACTS_ENV] = gpu_facts.read()
+# vLLM spawns the engine core and the worker, which run this file again as
+# __mp_main__ and inherit what this sets. The worker starts inside
+# mps_client(), so only the process started as __main__ leaves MPS.
+if __name__ == "__main__":
+    snapshot.leave_mps()
+    os.environ[gpu_facts.FACTS_ENV] = gpu_facts.read()
+# Every process imports vLLM without CUDA: only the worker may use it.
 with gpu_facts.answering(os.environ[gpu_facts.FACTS_ENV]):
     with contextlib.suppress(ImportError):
         import flashinfer  # noqa: F401
