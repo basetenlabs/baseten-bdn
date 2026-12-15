@@ -96,7 +96,20 @@ New file opens at `adapter.path` see published updates; files already open keep
 reading their original version. This requires a daemon with tag-watch support
 and a read-only tag or head source. Writable attachments and digest-pinned
 sources cannot watch. The returned attachment is a snapshot; use
-`get_attachment(adapter.id)` to read its current `pinned_source`.
+`get_attachment(adapter.id)` to read its current `pinned_source` and
+`update_policy`.
+
+When watching is requested but the daemon omits the policy or reports
+`"pinned"`, `attach` emits a `UserWarning` and returns the ready attachment
+normally. A missing policy is unknown, rather than confirmation of pinning or
+watching; an explicit `"pinned"` means the attachment is not watching.
+The client does not retry or detach automatically. The returned attachment's
+`update_policy` exposes what the daemon reported, and its id and path remain
+available for reads, inspection, or an explicit detach.
+
+Calls that omit the policy or explicitly request `"pinned"` still accept older
+responses without a policy field. Get and list operations expose the policy
+when available and return `None` when it is absent.
 
 To stop watching, attach again with the same source and target and
 `update_policy="pinned"`. The request waits for any pending swap and returns the

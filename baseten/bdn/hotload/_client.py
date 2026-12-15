@@ -37,6 +37,7 @@ import asyncio
 import re
 import time
 import uuid
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -287,6 +288,11 @@ class HotLoadClient:
             privileged_xattrs: Whether ``trusted.*``, ``security.*`` and
                 ``system.*`` xattrs may be set.
 
+        Warns:
+            UserWarning: Watching was requested, but the ready attachment's
+                policy is missing or ``"pinned"``. The attachment is returned
+                normally; no detach or retry is attempted.
+
         Raises:
             ValueError: A write argument with ``mode="read"``, or *include* or
                 *exclude* with ``mode="writable"``, an unknown update policy,
@@ -324,7 +330,7 @@ class HotLoadClient:
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
             deadline=_deadline(self._options, None),
         )
-        return _ready_attachment(_parse(VolumeAttachment, body))
+        return _ready_attachment(_parse(VolumeAttachment, body), update_policy)
 
     def commit(
         self,
@@ -599,7 +605,7 @@ class AsyncHotLoadClient:
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
             deadline=_deadline(self._options, None),
         )
-        return _ready_attachment(_parse(VolumeAttachment, body))
+        return _ready_attachment(_parse(VolumeAttachment, body), update_policy)
 
     async def commit(
         self,
@@ -1095,7 +1101,22 @@ def _parse(model: type[_ModelT], body: bytes) -> _ModelT:
         ) from error
 
 
-def _ready_attachment(attachment: VolumeAttachment) -> VolumeAttachment:
+def _ready_attachment(
+    attachment: VolumeAttachment, update_policy: Literal["pinned", "watch"] | None
+) -> VolumeAttachment:
     if attachment.state is not AttachmentState.READY:
         raise HotLoadAttachError(attachment)
+    if update_policy == "watch" and attachment.update_policy != "watch":
+        reported = (
+            "did not report its update policy"
+            if attachment.update_policy is None
+            else f"reported update_policy={attachment.update_policy!r}"
+        )
+        warnings.warn(
+            f"Hot Load attachment {attachment.id} at {attachment.path} is ready, "
+            f"but watching was not confirmed: the daemon {reported}. "
+            "The attachment remains available.",
+            UserWarning,
+            stacklevel=3,
+        )
     return attachment

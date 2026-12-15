@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pickle
+import warnings
 from typing import Any, Literal
 
 import httpx
@@ -135,7 +136,8 @@ def test_attach_raises_when_the_attachment_is_failed() -> None:
 def test_attach_retries_retryable_errors_with_the_same_key(
     policy: Literal["watch"] | None,
 ) -> None:
-    fake = FakeTransport([UNAVAILABLE, Reply(202, READY_ATTACHMENT)])
+    ready = {**READY_ATTACHMENT, **({"update_policy": policy} if policy else {})}
+    fake = FakeTransport([UNAVAILABLE, Reply(202, ready)])
 
     sync_client(fake).attach(SOURCE, target="probe", update_policy=policy)
 
@@ -460,7 +462,8 @@ async def test_async_attach_and_detach() -> None:
 async def test_async_attach_retries_retryable_errors_with_the_same_key(
     policy: Literal["watch"] | None,
 ) -> None:
-    fake = FakeTransport([UNAVAILABLE, Reply(202, READY_ATTACHMENT)])
+    ready = {**READY_ATTACHMENT, **({"update_policy": policy} if policy else {})}
+    fake = FakeTransport([UNAVAILABLE, Reply(202, ready)])
 
     await async_client(fake).attach(SOURCE, target="probe", update_policy=policy)
 
@@ -1252,6 +1255,8 @@ async def test_attach_update_policy_wire_contract(
     policy: Literal["pinned", "watch"] | None,
 ) -> None:
     ready = {**READY_ATTACHMENT, "source": source}
+    if policy is not None:
+        ready["update_policy"] = policy
     fake = FakeTransport([Reply(202, ready)])
     if asynchronous:
         attachment = await async_client(fake).attach(
@@ -1324,8 +1329,18 @@ async def test_disable_watch_preserves_attachment_and_returns_final_pin(
     moved = PINNED.rsplit("@", 1)[0] + "@b3:" + "b" * 64
     fake = FakeTransport(
         [
-            Reply(202, {**READY_ATTACHMENT, "source": source}),
-            Reply(202, {**READY_ATTACHMENT, "source": source, "pinned_source": moved}),
+            Reply(
+                202, {**READY_ATTACHMENT, "source": source, "update_policy": "watch"}
+            ),
+            Reply(
+                202,
+                {
+                    **READY_ATTACHMENT,
+                    "source": source,
+                    "pinned_source": moved,
+                    "update_policy": "pinned",
+                },
+            ),
         ]
     )
     if asynchronous:
@@ -1336,6 +1351,8 @@ async def test_disable_watch_preserves_attachment_and_returns_final_pin(
         sync = sync_client(fake)
         watched = sync.attach(source, target="probe", update_policy="watch")
         pinned = sync.attach(source, target="probe", update_policy="pinned")
+    assert watched.update_policy == "watch"
+    assert pinned.update_policy == "pinned"
     assert watched.id == pinned.id == ATTACHMENT_ID
     assert watched.path == pinned.path
     assert watched.pinned_source == PINNED
@@ -1368,4 +1385,98 @@ async def test_watch_digest_source_returns_daemon_validation_error(
             sync_client(fake).attach(PINNED, target="probe", update_policy="watch")
     assert raised.value.code == "INVALID_UPDATE_POLICY"
     assert not raised.value.retryable
+    assert len(fake.requests) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("requested", [None, "pinned", "watch"])
+@pytest.mark.parametrize("reported", [None, "pinned", "watch"])
+async def test_attach_checks_watch_confirmation_without_retrying_or_detaching(
+    asynchronous: bool,
+    requested: Literal["pinned", "watch"] | None,
+    reported: Literal["pinned", "watch"] | None,
+) -> None:
+    ready = {**READY_ATTACHMENT, **({"update_policy": reported} if reported else {})}
+    fake = FakeTransport([Reply(202, ready)])
+
+    async def attach() -> VolumeAttachment:
+        if asynchronous:
+            return await async_client(fake).attach(
+                SOURCE, target="probe", update_policy=requested
+            )
+        return sync_client(fake).attach(SOURCE, target="probe", update_policy=requested)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        attachment = await attach()
+    if requested == "watch" and reported != "watch":
+        assert len(caught) == 1
+        assert caught[0].category is UserWarning
+        message = str(caught[0].message)
+        assert "watching was not confirmed" in message
+        assert attachment.id in message
+        assert attachment.path in message
+        assert caught[0].filename == __file__
+        if reported is None:
+            assert "did not report its update policy" in message
+        else:
+            assert "reported update_policy='pinned'" in message
+    else:
+        assert caught == []
+    assert attachment == VolumeAttachment.model_validate(ready)
+    assert attachment.update_policy == reported
+    assert attachment.id == ATTACHMENT_ID
+    assert attachment.path == READY_ATTACHMENT["path"]
+    assert [(r.method, r.path) for r in fake.requests] == [
+        ("POST", "/v1/hotload/volumes")
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("reported", [None, "pinned", "watch"])
+async def test_get_and_list_expose_effective_policy_without_enforcing_watch(
+    asynchronous: bool,
+    reported: Literal["pinned", "watch"] | None,
+) -> None:
+    ready = {**READY_ATTACHMENT, **({"update_policy": reported} if reported else {})}
+    fake = FakeTransport([Reply(200, ready), Reply(200, {"volumes": [ready]})])
+    if asynchronous:
+        client = async_client(fake)
+        attachment = await client.get_attachment(ATTACHMENT_ID)
+        listing = await client.list_attachments()
+    else:
+        sync = sync_client(fake)
+        attachment = sync.get_attachment(ATTACHMENT_ID)
+        listing = sync.list_attachments()
+    assert attachment.update_policy == reported
+    assert listing == [attachment]
+    assert all(r.method == "GET" for r in fake.requests)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_failed_attach_takes_precedence_over_unconfirmed_watch(
+    asynchronous: bool,
+) -> None:
+    fake = FakeTransport([Reply(202, FAILED_ATTACHMENT)])
+    with pytest.raises(HotLoadAttachError) as raised:
+        if asynchronous:
+            await async_client(fake).attach(
+                SOURCE, target="probe", update_policy="watch"
+            )
+        else:
+            sync_client(fake).attach(SOURCE, target="probe", update_policy="watch")
+    assert raised.value.attachment.state is AttachmentState.FAILED
+    assert len(fake.requests) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_unknown_effective_policy_is_a_protocol_error(asynchronous: bool) -> None:
+    fake = FakeTransport([Reply(202, {**READY_ATTACHMENT, "update_policy": "invalid"})])
+    with pytest.raises(HotLoadProtocolError):
+        if asynchronous:
+            await async_client(fake).attach(
+                SOURCE, target="probe", update_policy="watch"
+            )
+        else:
+            sync_client(fake).attach(SOURCE, target="probe", update_policy="watch")
     assert len(fake.requests) == 1

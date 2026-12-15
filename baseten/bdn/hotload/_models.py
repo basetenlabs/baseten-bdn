@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -131,8 +131,8 @@ class VolumeAttachment(BaseModel):
     """One attached volume view, as the node reports it.
 
     Mirrors the daemon's resource. Unknown fields are ignored because the
-    daemon and this package ship in different images; unknown ``state`` values
-    are still rejected, since the caller cannot act on them.
+    daemon and this package ship in different images; unknown ``state`` or
+    ``update_policy`` values are rejected, since the caller cannot act on them.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -158,6 +158,10 @@ class VolumeAttachment(BaseModel):
     """Container path of the attached view, ``/bdn/mounts/<target>``."""
 
     state: AttachmentState
+
+    update_policy: Literal["pinned", "watch"] | None = None
+    """The daemon's applied policy. ``None`` means an older response did not
+    report it; it does not confirm either pinning or watching."""
 
     include: tuple[str, ...] = ()
     """Glob filters the view was narrowed to; empty means the whole volume."""
