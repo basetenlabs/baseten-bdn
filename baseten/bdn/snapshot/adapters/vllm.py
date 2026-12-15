@@ -92,7 +92,7 @@ def serve(
     Raises:
         ValueError: ``release`` is not one of the two values.
         TypeError: ``release`` is a class but not a :class:`CustomRelease`
-            subclass in a module.
+            subclass defined at the top level of a module, under its own name.
         baseten.bdn.snapshot.SnapshotError: The hooks cannot be served.
     """
     chosen = _chosen_release(release)
@@ -132,7 +132,8 @@ def start(
         ValueError: ``release`` is not one of the two values, or ``--host``
             names an address other than this machine's.
         TypeError: ``release`` is a class but not a :class:`CustomRelease`
-            subclass in a module other than ``__main__``.
+            subclass defined at the top level of a module other than
+            ``__main__``, under its own name.
         RuntimeError: vLLM exited before it answered ``/health``, for example
             because the hooks cannot be served. vLLM's log says why.
     """

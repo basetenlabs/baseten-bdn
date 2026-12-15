@@ -1309,10 +1309,24 @@ def local_release() -> type[CustomRelease]:
     return Local
 
 
+def built_release(name: str) -> type[CustomRelease]:
+    return type(name, (CustomRelease,), {})
+
+
+# Its path names a class this module does not have.
+RenamedRelease = built_release("Built")
+
+
 @pytest.mark.parametrize(
     "release, message",
-    [(dict, "CustomRelease subclass"), (local_release(), "inside a function")],
-    ids=["not-a-release", "local-class"],
+    [
+        (dict, "CustomRelease subclass"),
+        (local_release(), "under its own name"),
+        (RenamedRelease, "under its own name"),
+        # Its path imports the RecordingRelease above, another class.
+        (built_release("RecordingRelease"), "under its own name"),
+    ],
+    ids=["not-a-release", "local-class", "renamed-class", "shadowed-class"],
 )
 def test_serve_refuses_a_release_class_vllm_cannot_import(
     monkeypatch: pytest.MonkeyPatch, release: Any, message: str
@@ -1339,8 +1353,9 @@ def test_start_refuses_a_release_class_in_main(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(_launch.subprocess, "Popen", no_child)
     release = type("InMain", (CustomRelease,), {"__module__": "__main__"})
+    monkeypatch.setattr(sys.modules["__main__"], "InMain", release, raising=False)
 
-    with pytest.raises(TypeError, match="__main__"):
+    with pytest.raises(TypeError, match="vLLM's process does not run"):
         vllm_adapter.start("/models/qwen", release=release)
 
 

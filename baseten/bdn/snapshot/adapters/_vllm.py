@@ -78,18 +78,26 @@ class CustomRelease:
 
 
 def custom_release_path(release: type[CustomRelease]) -> str:
-    """``module:qualname``, how serve() passes the class to vLLM's API server."""
+    """``module:qualname``, how serve() passes the class to vLLM's API server,
+    which imports it from that path."""
     if not (isinstance(release, type) and issubclass(release, CustomRelease)):
         raise TypeError(
             f"release must be one of {sorted(RELEASES)} or a CustomRelease "
             f"subclass, got {release!r}"
         )
-    if "<locals>" in release.__qualname__:
-        raise TypeError(
-            f"{release.__qualname__} is defined inside a function: vLLM's API "
-            "server imports the release class, so define it in a module"
-        )
-    return f"{release.__module__}:{release.__qualname__}"
+    path = f"{release.__module__}:{release.__qualname__}"
+    refusal = (
+        f"vLLM's API server imports the release class as {path}, which does not "
+        f"give back {release!r}: define it at the top level of a module, under "
+        "its own name"
+    )
+    try:
+        imported = load_custom_release(path)
+    except (ImportError, AttributeError, SnapshotError) as error:
+        raise TypeError(refusal) from error
+    if imported is not release:
+        raise TypeError(refusal)
+    return path
 
 
 def load_custom_release(path: str) -> type[CustomRelease]:
