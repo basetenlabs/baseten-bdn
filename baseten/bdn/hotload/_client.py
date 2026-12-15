@@ -212,6 +212,7 @@ class HotLoadClient:
         target: str,
         include: Sequence[str] = (),
         exclude: Sequence[str] = (),
+        update_policy: Literal["pinned", "watch"] | None = None,
         mode: Literal["read", "writable"] = "read",
         tag: str | None = None,
         if_missing: Literal["empty"] | None = None,
@@ -253,6 +254,13 @@ class HotLoadClient:
                 Each name holds one attachment at a time.
             include: Glob filters selecting the files to materialize.
             exclude: Glob filters removing files from the selection.
+            update_policy: ``"watch"`` follows a read-only tag or head;
+                ``"pinned"`` disables watching and keeps the current version
+                when the same source and target are already watched. ``None``
+                omits the field, leaving the daemon's default of ``"pinned"``.
+                Watching requires daemon support and rejects digest sources.
+                Disabling waits for an in-flight swap; retry a retryable
+                ``SWAP_IN_FLIGHT`` error without assuming the policy changed.
             mode: ``"read"`` for a read-only view, ``"writable"`` for a
                 writable mount. Writable needs the pod's ``write`` grant on
                 the namespace as well as ``read`` on *source*.
@@ -281,7 +289,8 @@ class HotLoadClient:
 
         Raises:
             ValueError: A write argument with ``mode="read"``, or *include* or
-                *exclude* with ``mode="writable"``.
+                *exclude* with ``mode="writable"``, an unknown update policy,
+                or ``update_policy="watch"`` with ``mode="writable"``.
             HotLoadAttachError: The daemon answered with a ``FAILED``
                 attachment, which still holds the target; detach it first.
             HotLoadAPIError: The daemon rejected the request. On a held
@@ -297,6 +306,7 @@ class HotLoadClient:
             target,
             include,
             exclude,
+            update_policy=update_policy,
             mode=mode,
             tag=tag,
             if_missing=if_missing,
@@ -554,6 +564,7 @@ class AsyncHotLoadClient:
         target: str,
         include: Sequence[str] = (),
         exclude: Sequence[str] = (),
+        update_policy: Literal["pinned", "watch"] | None = None,
         mode: Literal["read", "writable"] = "read",
         tag: str | None = None,
         if_missing: Literal["empty"] | None = None,
@@ -570,6 +581,7 @@ class AsyncHotLoadClient:
             target,
             include,
             exclude,
+            update_policy=update_policy,
             mode=mode,
             tag=tag,
             if_missing=if_missing,
@@ -787,6 +799,7 @@ def _attach_request(
     include: Sequence[str],
     exclude: Sequence[str],
     *,
+    update_policy: Literal["pinned", "watch"] | None,
     mode: Literal["read", "writable"],
     tag: str | None,
     if_missing: Literal["empty"] | None,
@@ -797,6 +810,15 @@ def _attach_request(
     write_buffer_bytes: int | None,
     privileged_xattrs: bool,
 ) -> dict[str, Any]:
+    if update_policy not in (None, "pinned", "watch"):
+        raise ValueError(
+            f"update_policy must be 'pinned' or 'watch', not {update_policy!r}"
+        )
+    if update_policy == "watch" and mode == "writable":
+        raise ValueError("update_policy='watch' requires mode='read'")
+    body: dict[str, Any] = {"source": source, "target": target}
+    if update_policy is not None:
+        body["update_policy"] = update_policy
     # 64-bit fields cross the wire as decimal strings.
     write_fields: dict[str, Any] = {
         "tag": tag,
@@ -816,7 +838,6 @@ def _attach_request(
     if mode == "read":
         if write_fields:
             raise ValueError(f"{', '.join(write_fields)} apply only to mode='writable'")
-        body: dict[str, Any] = {"source": source, "target": target}
         if include:
             body["include"] = list(include)
         if exclude:
@@ -828,7 +849,7 @@ def _attach_request(
                 "a writable attach takes no include or exclude;"
                 " its commit publishes the whole tree"
             )
-        return {"mode": mode, "source": source, "target": target, **write_fields}
+        return {"mode": mode, **body, **write_fields}
     raise ValueError(f"mode must be 'read' or 'writable', not {mode!r}")
 
 
