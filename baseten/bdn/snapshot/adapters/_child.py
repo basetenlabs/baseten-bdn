@@ -14,5 +14,11 @@ if __name__ == "__main__":
     if engine not in ENGINES:
         raise SystemExit(f"{engine!r} is not one of {ENGINES}")
     adapter = importlib.import_module(f"baseten.bdn.snapshot.adapters.{engine}")
-    # serve() checks the release.
-    adapter.serve(args, release=cast(Release, release))
+    if engine == "vllm" and ":" in release:
+        # A vllm.CustomRelease subclass, as module:qualname.
+        from baseten.bdn.snapshot.adapters._vllm import load_custom_release
+
+        adapter.serve(args, release=load_custom_release(release))
+    else:
+        # serve() checks the release.
+        adapter.serve(args, release=cast(Release, release))

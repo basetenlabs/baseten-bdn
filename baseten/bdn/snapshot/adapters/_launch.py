@@ -14,11 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 
 from baseten.bdn.snapshot._server import logger
-from baseten.bdn.snapshot.adapters._engine import (
-    Release,
-    configure_logging,
-    release_tags,
-)
+from baseten.bdn.snapshot.adapters._engine import configure_logging
 
 if TYPE_CHECKING:
     from starlette.responses import Response
@@ -34,11 +30,11 @@ HEALTH_TIMEOUT_SEC = 2.0
 STOP_TIMEOUT_SEC = 30.0
 
 
-def start(engine: EngineName, args: str | Sequence[str], release: Release) -> Server:
+def start(engine: EngineName, args: str | Sequence[str], release: str) -> Server:
     """Starts ``engine``'s server with the snapshot hooks in a child process,
     as the adapter's ``serve()`` runs it, and returns once it answers
-    ``/health``. See ``vllm.start`` and ``sglang.start``."""
-    release_tags(release)
+    ``/health``. ``release`` is the release the adapter checked, as the child
+    reads it. See ``vllm.start`` and ``sglang.start``."""
     name = _DISPLAY_NAMES[engine]
     argv = shlex.split(args) if isinstance(args, str) else list(args)
     host = _option(argv, "--host")
@@ -153,7 +149,7 @@ class Server:
             self.process.wait()
 
 
-def _child_command(engine: EngineName, release: Release, argv: list[str]) -> list[str]:
+def _child_command(engine: EngineName, release: str, argv: list[str]) -> list[str]:
     return [sys.executable, "-m", _CHILD_MODULE, engine, release, *argv]
 
 

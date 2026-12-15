@@ -117,6 +117,7 @@ def start(args: str | Sequence[str], *, release: Release = "kv_cache") -> Server
         RuntimeError: SGLang exited before it answered ``/health``, for
             example because the hooks cannot be served. SGLang's log says why.
     """
+    release_tags(release)
     return _launch.start("sglang", args, release)
 
 

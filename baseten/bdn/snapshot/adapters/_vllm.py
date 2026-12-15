@@ -27,6 +27,7 @@ from typing import Any
 from baseten.bdn.snapshot._hooks import AsyncHookServer
 from baseten.bdn.snapshot._server import SnapshotError, logger
 from baseten.bdn.snapshot.adapters._engine import (
+    RELEASE_ENV,
     RELEASES,
     EngineHooks,
     Tags,
@@ -42,13 +43,94 @@ _GATE = "baseten_bdn_snapshot_gate"
 _HOOKS = "baseten_bdn_snapshot_hooks"
 
 
+class CustomRelease:
+    """What pause frees and resume brings back, for a server the built-in
+    releases do not fit, such as one that drops its GPU worker process.
+
+    Pass the class itself as ``release`` to
+    :func:`~baseten.bdn.snapshot.adapters.vllm.serve` or
+    :func:`~baseten.bdn.snapshot.adapters.vllm.start`. vLLM's API server creates
+    it with no arguments, so it must be importable from its module, and for
+    ``start()`` that module cannot be ``__main__``.
+
+    Pause still turns new requests away and waits for the running ones before
+    :meth:`release`, and resume lets requests in again after :meth:`restore`.
+    Before :meth:`release`, pause also clears vLLM's prefix, multimodal and
+    encoder caches, as vLLM's sleep does, since they describe GPU memory a
+    release may free.
+    Both get vLLM's engine client, ``AsyncLLM``, whose ``collective_rpc``
+    reaches the executor; a server can run its own executor with
+    ``--distributed-executor-backend``.
+    """
+
+    def check(self, vllm_config: Any, args: Any) -> None:
+        """Raises SnapshotError for a server this release cannot pause. Runs
+        once the engine is up and before the server listens, so a refusal stops
+        it. Checks nothing by default."""
+
+    async def release(self, client: Any) -> None:
+        """Frees GPU memory, so the capture leaves it out."""
+        raise NotImplementedError
+
+    async def restore(self, client: Any) -> None:
+        """Brings back what :meth:`release` freed."""
+        raise NotImplementedError
+
+
+def custom_release_path(release: type[CustomRelease]) -> str:
+    """``module:qualname``, how serve() passes the class to vLLM's API server,
+    which imports it from that path."""
+    if not (isinstance(release, type) and issubclass(release, CustomRelease)):
+        raise TypeError(
+            f"release must be one of {sorted(RELEASES)} or a CustomRelease "
+            f"subclass, got {release!r}"
+        )
+    path = f"{release.__module__}:{release.__qualname__}"
+    refusal = (
+        f"vLLM's API server imports the release class as {path}, which does not "
+        f"give back {release!r}: define it at the top level of a module, under "
+        "its own name"
+    )
+    try:
+        imported = load_custom_release(path)
+    except (ImportError, AttributeError, SnapshotError) as error:
+        raise TypeError(refusal) from error
+    if imported is not release:
+        raise TypeError(refusal)
+    return path
+
+
+def load_custom_release(path: str) -> type[CustomRelease]:
+    module_name, _, qualname = path.partition(":")
+    found: Any = importlib.import_module(module_name)
+    for name in qualname.split("."):
+        found = getattr(found, name)
+    if not (isinstance(found, type) and issubclass(found, CustomRelease)):
+        raise SnapshotError(f"{path} is not a CustomRelease subclass")
+    return found
+
+
+def _release_from_env() -> Tags | type[CustomRelease] | None:
+    value = os.environ.get(RELEASE_ENV)
+    if value is not None and ":" in value:
+        return load_custom_release(value)
+    return release_from_env()
+
+
 class VllmEngine:
     """Drives vLLM's in-process engine client, ``AsyncLLM``."""
 
-    def __init__(self, client: Any, gate: AdmissionGate, responses: Any = None) -> None:
+    def __init__(
+        self,
+        client: Any,
+        gate: AdmissionGate,
+        responses: Any = None,
+        custom: CustomRelease | None = None,
+    ) -> None:
         self.client = client
         self.gate = gate
         self.responses = responses
+        self.custom = custom
         # AsyncLLM.release_kv_cache_memory first appears in v0.31.0.
         self.discards_kv_cache = hasattr(client, "release_kv_cache_memory")
 
@@ -75,6 +157,10 @@ class VllmEngine:
         self.gate.closed = False
 
     async def release_memory(self, tags: Tags) -> None:
+        if self.custom is not None:
+            await self.clear_caches()
+            await step("release", self.custom.release(self.client))
+            return
         # The executor returns from sleep without sleeping when it already
         # sleeps (v0.26.0 vllm/v1/executor/abstract.py:318-321), and resume
         # would then wake an engine it did not put to sleep. is_sleeping is
@@ -99,7 +185,21 @@ class VllmEngine:
             # Before v0.31.0 level 1 is the only way to drop the KV cache.
             await step("sleep", self.client.sleep(level=1, mode="wait"))
 
+    async def clear_caches(self) -> None:
+        """Clears what the engine core keeps about the KV cache and the
+        encoder outputs, which a custom release may free: a prefix-cache hit
+        after resume would otherwise read KV blocks nothing wrote. vLLM's sleep
+        clears the same caches (v0.26.0 vllm/v1/engine/core.py:847)."""
+        # False when requests still run (v0.26.0 vllm/v1/engine/async_llm.py:921).
+        if not await step("reset_prefix_cache", self.client.reset_prefix_cache()):
+            raise SnapshotError("vLLM did not reset its prefix cache")
+        await step("reset_mm_cache", self.client.reset_mm_cache())
+        await step("reset_encoder_cache", self.client.reset_encoder_cache())
+
     async def restore_memory(self, tags: Tags) -> None:
+        if self.custom is not None:
+            await step("restore", self.custom.restore(self.client))
+            return
         if "weights" in tags or not self.discards_kv_cache:
             await step("wake_weights", self.client.wake_up(tags=["weights"]))
         if "weights" in tags:
@@ -205,21 +305,9 @@ def check_launch(args: Any) -> None:
         )
 
 
-def _checked_release(tags: Tags, vllm_config: Any, args: Any) -> Tags:
-    """The release to serve, or SnapshotError for a server the hooks cannot
-    serve, which stops it before it listens."""
-    if not vllm_config.model_config.enable_sleep_mode:
-        raise SnapshotError(
-            "vLLM runs without --enable-sleep-mode, which pause needs to free GPU "
-            "memory: add it to the server's arguments"
-        )
-    # sleep(mode="wait") raises in the in-process engine (v0.26.0
-    # vllm/v1/engine/core.py:839).
-    if int(os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1")) == 0:
-        raise SnapshotError(
-            "VLLM_ENABLE_V1_MULTIPROCESSING is 0, and vLLM's in-process engine "
-            "cannot sleep"
-        )
+def _check_one_engine(args: Any) -> None:
+    """SnapshotError for a server with more than one API server or engine,
+    whatever the release."""
     api_server_count = getattr(args, "api_server_count", None) or 1
     if api_server_count > 1:
         raise SnapshotError(
@@ -232,6 +320,24 @@ def _checked_release(tags: Tags, vllm_config: Any, args: Any) -> Tags:
             f"--data-parallel-size is {data_parallel_size}: the snapshot hooks "
             "support one engine"
         )
+
+
+def _checked_release(tags: Tags, vllm_config: Any, args: Any) -> Tags:
+    """The built-in release to serve, or SnapshotError for a server the hooks
+    cannot serve, which stops it before it listens."""
+    _check_one_engine(args)
+    if not vllm_config.model_config.enable_sleep_mode:
+        raise SnapshotError(
+            "vLLM runs without --enable-sleep-mode, which pause needs to free GPU "
+            "memory: add it to the server's arguments"
+        )
+    # sleep(mode="wait") raises in the in-process engine (v0.26.0
+    # vllm/v1/engine/core.py:839).
+    if int(os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1")) == 0:
+        raise SnapshotError(
+            "VLLM_ENABLE_V1_MULTIPROCESSING is 0, and vLLM's in-process engine "
+            "cannot sleep"
+        )
     return _reloadable_release(tags, vllm_config)
 
 
@@ -243,11 +349,11 @@ class EndpointPlugin:
     name = PLUGIN_NAME
     required_tasks = None
 
-    def __init__(self, tags: Tags | None) -> None:
-        self.tags = tags
+    def __init__(self, release: Tags | type[CustomRelease] | None) -> None:
+        self.release = release
 
     def attach_router(self, app: Any) -> None:
-        if self.tags is None:
+        if self.release is None:
             return
         gate = AdmissionGate()
         setattr(app.state, _GATE, gate)
@@ -255,14 +361,23 @@ class EndpointPlugin:
 
     async def init_state(self, engine_client: Any, state: Any, args: Any) -> None:
         # The CPU-only render server has no engine to snapshot.
-        if self.tags is None or engine_client is None:
+        if self.release is None or engine_client is None:
             return
         # Before any refusal, so a refused server still names its engine.
         mark_engine("vllm")
         # A raise here propagates out of vLLM's init_app_state and stops the
         # server before it listens.
-        tags = _checked_release(self.tags, engine_client.vllm_config, args)
-        engine = VllmEngine(engine_client, getattr(state, _GATE), responses_of(state))
+        custom = None
+        if isinstance(self.release, type):
+            _check_one_engine(args)
+            custom = self.release()
+            custom.check(engine_client.vllm_config, args)
+            tags: Tags = ()
+        else:
+            tags = _checked_release(self.release, engine_client.vllm_config, args)
+        engine = VllmEngine(
+            engine_client, getattr(state, _GATE), responses_of(state), custom
+        )
         hooks = EngineHooks(engine, tags)
         server = AsyncHookServer(pause=hooks.pause, resume=hooks.resume)
         await server.start()
@@ -272,4 +387,4 @@ class EndpointPlugin:
 
 def plugin() -> EndpointPlugin:
     """The ``vllm.endpoint_plugins`` entry point."""
-    return EndpointPlugin(release_from_env())
+    return EndpointPlugin(_release_from_env())
