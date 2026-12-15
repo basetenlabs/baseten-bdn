@@ -37,7 +37,7 @@ import os
 import sys
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
 import h11
@@ -171,10 +171,15 @@ class Listener:
     """A bound hook socket and the requests it is answering."""
 
     def __init__(
-        self, server: asyncio.Server, socket_path: str, requests: set[asyncio.Task]
+        self,
+        server: asyncio.Server,
+        socket_path: str,
+        lock_path: str,
+        requests: set[asyncio.Task],
     ) -> None:
         self._server = server
         self._socket_path = socket_path
+        self._lock_path = lock_path
         self._requests = requests
 
     @property
@@ -182,17 +187,24 @@ class Listener:
         return self._socket_path
 
     async def close(self) -> None:
-        """Stops accepting, ends the requests in progress, such as a ready
-        request still waiting, and removes the socket file."""
-        self._server.close()
-        for request in list(self._requests):
-            request.cancel()
-        await asyncio.gather(*self._requests, return_exceptions=True)
-        # Until every connection has closed, a loop that stops leaves one whose
-        # cleanup then fails when it is garbage collected.
-        await self._server.wait_closed()
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self._socket_path)
+        """Removes the socket file, stops accepting and ends the requests in
+        progress, such as a ready request still waiting."""
+        try:
+            # listen() leaves a path alone while its server listens, so under
+            # the lock the file is still this listener's until the server stops.
+            async with _socket_lock(self._lock_path):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self._socket_path)
+                self._server.close()
+        finally:
+            # Also when the lock could not be taken.
+            self._server.close()
+            for request in list(self._requests):
+                request.cancel()
+            await asyncio.gather(*self._requests, return_exceptions=True)
+            # Until every connection has closed, a loop that stops leaves one
+            # whose cleanup then fails when it is garbage collected.
+            await self._server.wait_closed()
 
 
 async def listen(socket_path: str, routes: Mapping[tuple[str, str], Route]) -> Listener:
@@ -216,22 +228,30 @@ async def listen(socket_path: str, routes: Mapping[tuple[str, str], Route]) -> L
         finally:
             requests.discard(request)
 
-    # One engine process at a time chooses and binds: one that probed a path
-    # between another's unlink and bind would unlink that process's socket.
-    lock = os.open(f"{socket_path}.lock", os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        await _lock(lock, socket_path)
+    # One engine process at a time chooses and binds, or removes, a socket: one
+    # that probed a path between another's unlink and bind would unlink that
+    # process's socket.
+    lock_path = f"{socket_path}.lock"
+    async with _socket_lock(lock_path):
         path = await _free_socket_path(socket_path)
         # A socket file nobody listens on was left by a process that exited.
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
         server = await asyncio.start_unix_server(handle, path)
+    return Listener(server, path, lock_path, requests)
+
+
+@contextlib.asynccontextmanager
+async def _socket_lock(lock_path: str) -> AsyncIterator[None]:
+    lock = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        await _lock(lock, lock_path)
+        yield
     finally:
         os.close(lock)
-    return Listener(server, path, requests)
 
 
-async def _lock(lock: int, socket_path: str) -> None:
+async def _lock(lock: int, lock_path: str) -> None:
     if sys.platform == "win32":
         raise SnapshotError(_WINDOWS_UNSUPPORTED)
     deadline = time.monotonic() + START_LOCK_WAIT_SEC
@@ -242,8 +262,8 @@ async def _lock(lock: int, socket_path: str) -> None:
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 raise SnapshotError(
-                    f"another process held {socket_path}.lock for "
-                    f"{START_LOCK_WAIT_SEC:g}s while choosing its hook socket"
+                    f"another process held {lock_path} for {START_LOCK_WAIT_SEC:g}s "
+                    "while it chose or removed its hook socket"
                 ) from None
             await asyncio.sleep(START_LOCK_POLL_SEC)
 

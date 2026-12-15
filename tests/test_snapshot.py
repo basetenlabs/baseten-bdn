@@ -18,6 +18,7 @@ from collections.abc import Iterator
 import pytest
 
 from baseten.bdn import snapshot
+from baseten.bdn.snapshot import _server
 
 unix_only = pytest.mark.skipif(
     sys.platform == "win32", reason="the hook server listens on a Unix socket"
@@ -438,6 +439,27 @@ def test_close_ends_a_waiting_ready_request_and_removes_the_socket(
     assert not os.path.exists(socket_path)
     with snapshot.HookServer(pause=recorder.pause, resume=recorder.resume):
         assert call(socket_path, "GET", "/v1/snapshot/ready")[0] == 204
+
+
+@unix_only
+async def test_close_leaves_a_socket_another_engine_bound_while_it_closed(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closing = await _server.listen(socket_path, {})
+    wait_closed = closing._server.wait_closed
+    started: list[_server.Listener] = []
+
+    async def start_another_engine() -> None:
+        await wait_closed()
+        started.append(await _server.listen(socket_path, {}))
+
+    monkeypatch.setattr(closing._server, "wait_closed", start_another_engine)
+    await closing.close()
+
+    assert started[0].socket_path == socket_path
+    assert os.path.exists(socket_path)
+    await started[0].close()
+    assert not os.path.exists(socket_path)
 
 
 @unix_only
