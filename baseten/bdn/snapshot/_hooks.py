@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import os
 import threading
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, Self, TypeVar
 
@@ -21,8 +23,33 @@ from baseten.bdn.snapshot._server import (
 )
 
 SOCKET_ENV = "SNAPSHOT_SERVER_SOCKET"
+# The supervisor's bound on one pause, which it reads from the same variable.
+HOOK_TIMEOUT_ENV = "SNAPSHOT_HOOK_TIMEOUT_SECS"
+DEFAULT_HOOK_TIMEOUT_SEC = 60
+
+_pause_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "baseten_bdn_snapshot_pause_deadline", default=None
+)
 
 T = TypeVar("T")
+
+
+def pause_time_left() -> float:
+    """The seconds left before Baseten stops waiting for the pause in progress,
+    negative once that time has passed.
+
+    For a pause that does slow work and can do less of it, such as starting a
+    helper process it can go without. Call it from ``pause`` or from anything
+    ``pause`` awaits or runs in :class:`HookServer`'s worker thread; a thread
+    that ``pause`` starts itself does not see it.
+
+    Raises:
+        SnapshotError: No pause is in progress here.
+    """
+    deadline = _pause_deadline.get()
+    if deadline is None:
+        raise SnapshotError("pause_time_left() is called outside a pause")
+    return deadline - time.monotonic()
 
 
 class AsyncHookServer:
@@ -282,7 +309,11 @@ class _Hooks:
                 return
             if self._state == self.SERVING:
                 raise SnapshotError("pause after resume: a container is captured once")
-            await self._run("pause", self._pause)
+            token = _pause_deadline.set(time.monotonic() + _hook_timeout_sec())
+            try:
+                await self._run("pause", self._pause)
+            finally:
+                _pause_deadline.reset(token)
             self._state = self.PAUSED
 
     async def resume(self) -> None:
@@ -307,6 +338,15 @@ class _Hooks:
         except Exception as error:
             self._failed = f"{name} raised {error!r}"
             raise
+
+
+def _hook_timeout_sec() -> int:
+    """The supervisor refuses to start on a value that is not a number, so
+    such a value never reaches a pause; the default stands in for it."""
+    try:
+        return int(os.environ.get(HOOK_TIMEOUT_ENV, DEFAULT_HOOK_TIMEOUT_SEC))
+    except ValueError:
+        return DEFAULT_HOOK_TIMEOUT_SEC
 
 
 def _socket_path_from_env() -> str | None:
