@@ -215,7 +215,9 @@ def _probe(context: StandbyContext, modules: Sequence[str], timeout: float) -> d
             raise SnapshotError(
                 f"the standby did not import its preload in {timeout:.1f}s"
             ) from error
-        raise
+        # The forkserver ignores only ImportError from its preload: any other
+        # exception stops it, and the connection to it fails here.
+        raise SnapshotError(f"the standby did not start: {error!r}") from error
     finally:
         watchdog.cancel()
         watchdog.join()

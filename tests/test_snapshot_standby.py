@@ -80,6 +80,8 @@ def test_a_child_has_the_preload_imported_and_the_callers_environment(
     "source, message",
     [
         ("import no_such_module_anywhere\n", "could not import"),
+        # The forkserver ignores only ImportError: anything else stops it.
+        ("raise RuntimeError('preload broke')\n", "did not start"),
         (
             # What torch records once CUDA is initialised.
             (
@@ -95,7 +97,12 @@ def test_a_child_has_the_preload_imported_and_the_callers_environment(
             "child_processes=",
         ),
     ],
-    ids=["import-fails", "cuda-initialized", "child-left-running"],
+    ids=[
+        "import-fails",
+        "import-raises",
+        "cuda-initialized",
+        "child-left-running",
+    ],
 )
 @linux_only
 def test_start_refuses_a_preload_the_capture_cannot_hold(
