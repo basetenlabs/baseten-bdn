@@ -280,32 +280,6 @@ class HotLoadAttachError(HotLoadError):
         )
 
 
-class HotLoadWatchNotConfirmedError(HotLoadError):
-    """The daemon returned a ready attachment without confirming watching.
-
-    ``attachment`` retains the returned id and path. The attach may already
-    have created or moved a mount; inspect it or detach it by id. The client
-    neither retries nor detaches automatically.
-    """
-
-    def __init__(self, attachment: VolumeAttachment) -> None:
-        super().__init__(attachment)
-        self.attachment = attachment
-
-    def __str__(self) -> str:
-        attachment = self.attachment
-        reported = (
-            "did not report an update policy"
-            if attachment.update_policy is None
-            else f"reported update_policy={attachment.update_policy!r}"
-        )
-        return (
-            f"Watching was not confirmed for Hot Load attachment {attachment.id} "
-            f"at {attachment.path}: the daemon {reported}. "
-            "The attachment may remain mounted; inspect or detach it by id."
-        )
-
-
 class HotLoadCommitError(HotLoadError):
     """A commit of a writable attachment published no version.
 

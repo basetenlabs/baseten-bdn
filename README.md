@@ -99,13 +99,13 @@ sources cannot watch. The returned attachment is a snapshot; use
 `get_attachment(adapter.id)` to read its current `pinned_source` and
 `update_policy`.
 
-An explicit watch request succeeds only when the daemon reports
-`update_policy="watch"`. A missing policy is unknown, rather than confirmation
-of pinning or watching. If the response omits the field or reports `"pinned"`,
-`attach` raises `HotLoadWatchNotConfirmedError`. Its `attachment` contains the
-returned id and path; the attach may already have created or moved the mount.
-The client does not retry or detach it automatically. Inspect it with
-`get_attachment(error.attachment.id)`, or detach it if it is no longer needed.
+When watching is requested but the daemon omits the policy or reports
+`"pinned"`, `attach` emits a `UserWarning` and returns the ready attachment
+normally. A missing policy is unknown, rather than confirmation of pinning or
+watching; an explicit `"pinned"` means the attachment is not watching.
+The client does not retry or detach automatically. The returned attachment's
+`update_policy` exposes what the daemon reported, and its id and path remain
+available for reads, inspection, or an explicit detach.
 
 Calls that omit the policy or explicitly request `"pinned"` still accept older
 responses without a policy field. Get and list operations expose the policy

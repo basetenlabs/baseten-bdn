@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pickle
+import warnings
 from typing import Any, Literal
 
 import httpx
@@ -21,7 +22,6 @@ from baseten.bdn.hotload import (
     HotLoadError,
     HotLoadProtocolError,
     HotLoadTimeoutError,
-    HotLoadWatchNotConfirmedError,
     VolumeAttachment,
     WriteState,
 )
@@ -1406,18 +1406,23 @@ async def test_attach_checks_watch_confirmation_without_retrying_or_detaching(
             )
         return sync_client(fake).attach(SOURCE, target="probe", update_policy=requested)
 
-    if requested == "watch" and reported != "watch":
-        with pytest.raises(
-            HotLoadWatchNotConfirmedError, match="Watching was not confirmed"
-        ) as raised:
-            await attach()
-        assert isinstance(raised.value, HotLoadError)
-        attachment = raised.value.attachment
-        restored = pickle.loads(pickle.dumps(raised.value))
-        assert restored.attachment == attachment
-        assert "inspect or detach" in str(restored)
-    else:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         attachment = await attach()
+    if requested == "watch" and reported != "watch":
+        assert len(caught) == 1
+        assert caught[0].category is UserWarning
+        message = str(caught[0].message)
+        assert "watching was not confirmed" in message
+        assert attachment.id in message
+        assert attachment.path in message
+        assert caught[0].filename == __file__
+        if reported is None:
+            assert "did not report its update policy" in message
+        else:
+            assert "reported update_policy='pinned'" in message
+    else:
+        assert caught == []
     assert attachment == VolumeAttachment.model_validate(ready)
     assert attachment.update_policy == reported
     assert attachment.id == ATTACHMENT_ID

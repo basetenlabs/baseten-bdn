@@ -37,6 +37,7 @@ import asyncio
 import re
 import time
 import uuid
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,7 +59,6 @@ from baseten.bdn.hotload._models import (
     HotLoadError,
     HotLoadProtocolError,
     HotLoadTimeoutError,
-    HotLoadWatchNotConfirmedError,
     VolumeAttachment,
     WriteState,
     WriteStatus,
@@ -288,13 +288,15 @@ class HotLoadClient:
             privileged_xattrs: Whether ``trusted.*``, ``security.*`` and
                 ``system.*`` xattrs may be set.
 
+        Warns:
+            UserWarning: Watching was requested, but the ready attachment's
+                policy is missing or ``"pinned"``. The attachment is returned
+                normally; no detach or retry is attempted.
+
         Raises:
             ValueError: A write argument with ``mode="read"``, or *include* or
                 *exclude* with ``mode="writable"``, an unknown update policy,
                 or ``update_policy="watch"`` with ``mode="writable"``.
-            HotLoadWatchNotConfirmedError: Watching was requested, but the
-                response omitted the policy or reported ``"pinned"``. The
-                error carries the attachment; no detach or retry is attempted.
             HotLoadAttachError: The daemon answered with a ``FAILED``
                 attachment, which still holds the target; detach it first.
             HotLoadAPIError: The daemon rejected the request. On a held
@@ -1105,5 +1107,16 @@ def _ready_attachment(
     if attachment.state is not AttachmentState.READY:
         raise HotLoadAttachError(attachment)
     if update_policy == "watch" and attachment.update_policy != "watch":
-        raise HotLoadWatchNotConfirmedError(attachment)
+        reported = (
+            "did not report its update policy"
+            if attachment.update_policy is None
+            else f"reported update_policy={attachment.update_policy!r}"
+        )
+        warnings.warn(
+            f"Hot Load attachment {attachment.id} at {attachment.path} is ready, "
+            f"but watching was not confirmed: the daemon {reported}. "
+            "The attachment remains available.",
+            UserWarning,
+            stacklevel=3,
+        )
     return attachment
