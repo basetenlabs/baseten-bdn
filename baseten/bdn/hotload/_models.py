@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -131,8 +131,8 @@ class VolumeAttachment(BaseModel):
     """One attached volume view, as the node reports it.
 
     Mirrors the daemon's resource. Unknown fields are ignored because the
-    daemon and this package ship in different images; unknown ``state`` values
-    are still rejected, since the caller cannot act on them.
+    daemon and this package ship in different images; unknown ``state`` or
+    ``update_policy`` values are rejected, since the caller cannot act on them.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -158,6 +158,10 @@ class VolumeAttachment(BaseModel):
     """Container path of the attached view, ``/bdn/mounts/<target>``."""
 
     state: AttachmentState
+
+    update_policy: Literal["pinned", "watch"] | None = None
+    """The daemon's applied policy. ``None`` means an older response did not
+    report it; it does not confirm either pinning or watching."""
 
     include: tuple[str, ...] = ()
     """Glob filters the view was narrowed to; empty means the whole volume."""
@@ -273,6 +277,32 @@ class HotLoadAttachError(HotLoadError):
         return (
             f"Hot Load attachment {attachment.id} for {attachment.source} at "
             f"{attachment.path} is {attachment.state.value}; detach it before retrying"
+        )
+
+
+class HotLoadWatchNotConfirmedError(HotLoadError):
+    """The daemon returned a ready attachment without confirming watching.
+
+    ``attachment`` retains the returned id and path. The attach may already
+    have created or moved a mount; inspect it or detach it by id. The client
+    neither retries nor detaches automatically.
+    """
+
+    def __init__(self, attachment: VolumeAttachment) -> None:
+        super().__init__(attachment)
+        self.attachment = attachment
+
+    def __str__(self) -> str:
+        attachment = self.attachment
+        reported = (
+            "did not report an update policy"
+            if attachment.update_policy is None
+            else f"reported update_policy={attachment.update_policy!r}"
+        )
+        return (
+            f"Watching was not confirmed for Hot Load attachment {attachment.id} "
+            f"at {attachment.path}: the daemon {reported}. "
+            "The attachment may remain mounted; inspect or detach it by id."
         )
 
 

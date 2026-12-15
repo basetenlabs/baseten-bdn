@@ -96,7 +96,20 @@ New file opens at `adapter.path` see published updates; files already open keep
 reading their original version. This requires a daemon with tag-watch support
 and a read-only tag or head source. Writable attachments and digest-pinned
 sources cannot watch. The returned attachment is a snapshot; use
-`get_attachment(adapter.id)` to read its current `pinned_source`.
+`get_attachment(adapter.id)` to read its current `pinned_source` and
+`update_policy`.
+
+An explicit watch request succeeds only when the daemon reports
+`update_policy="watch"`. A missing policy is unknown, rather than confirmation
+of pinning or watching. If the response omits the field or reports `"pinned"`,
+`attach` raises `HotLoadWatchNotConfirmedError`. Its `attachment` contains the
+returned id and path; the attach may already have created or moved the mount.
+The client does not retry or detach it automatically. Inspect it with
+`get_attachment(error.attachment.id)`, or detach it if it is no longer needed.
+
+Calls that omit the policy or explicitly request `"pinned"` still accept older
+responses without a policy field. Get and list operations expose the policy
+when available and return `None` when it is absent.
 
 To stop watching, attach again with the same source and target and
 `update_policy="pinned"`. The request waits for any pending swap and returns the

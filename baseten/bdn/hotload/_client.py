@@ -58,6 +58,7 @@ from baseten.bdn.hotload._models import (
     HotLoadError,
     HotLoadProtocolError,
     HotLoadTimeoutError,
+    HotLoadWatchNotConfirmedError,
     VolumeAttachment,
     WriteState,
     WriteStatus,
@@ -291,6 +292,9 @@ class HotLoadClient:
             ValueError: A write argument with ``mode="read"``, or *include* or
                 *exclude* with ``mode="writable"``, an unknown update policy,
                 or ``update_policy="watch"`` with ``mode="writable"``.
+            HotLoadWatchNotConfirmedError: Watching was requested, but the
+                response omitted the policy or reported ``"pinned"``. The
+                error carries the attachment; no detach or retry is attempted.
             HotLoadAttachError: The daemon answered with a ``FAILED``
                 attachment, which still holds the target; detach it first.
             HotLoadAPIError: The daemon rejected the request. On a held
@@ -324,7 +328,7 @@ class HotLoadClient:
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
             deadline=_deadline(self._options, None),
         )
-        return _ready_attachment(_parse(VolumeAttachment, body))
+        return _ready_attachment(_parse(VolumeAttachment, body), update_policy)
 
     def commit(
         self,
@@ -599,7 +603,7 @@ class AsyncHotLoadClient:
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
             deadline=_deadline(self._options, None),
         )
-        return _ready_attachment(_parse(VolumeAttachment, body))
+        return _ready_attachment(_parse(VolumeAttachment, body), update_policy)
 
     async def commit(
         self,
@@ -1095,7 +1099,11 @@ def _parse(model: type[_ModelT], body: bytes) -> _ModelT:
         ) from error
 
 
-def _ready_attachment(attachment: VolumeAttachment) -> VolumeAttachment:
+def _ready_attachment(
+    attachment: VolumeAttachment, update_policy: Literal["pinned", "watch"] | None
+) -> VolumeAttachment:
     if attachment.state is not AttachmentState.READY:
         raise HotLoadAttachError(attachment)
+    if update_policy == "watch" and attachment.update_policy != "watch":
+        raise HotLoadWatchNotConfirmedError(attachment)
     return attachment
