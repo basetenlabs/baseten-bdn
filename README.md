@@ -202,8 +202,10 @@ cannot await an engine that runs on another event loop, such as vLLM's async
 engine inside a truss model. A truss model that serves stock vLLM uses
 `vllm.start()` (below) instead.
 
-- Run one hook server per replica, in the process that owns the engine.
-  Starting a second one raises `SnapshotError`.
+- Run one hook server per engine process, in the process that owns the
+  engine. A container with several, such as one vLLM server per model, sets
+  `SNAPSHOT_ENGINE_COUNT` to their number, and Baseten pauses and resumes them
+  all together. Starting more hook servers than that raises `SnapshotError`.
 - `pause` runs once, before the capture. It stops GPU work and gets the model
   ready for the capture, such as by freeing GPU memory, in every process that
   uses the GPU, since the whole replica is frozen together.

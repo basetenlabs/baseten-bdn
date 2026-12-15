@@ -15,6 +15,10 @@ container is frozen):
   ``{"phase", "start_unix_nano", "end_unix_nano", "outcome", "error_type"?}``.
 * An unknown route answers ``404``, and a request that does not parse ``400``.
 
+A container with several engine processes sets ``SNAPSHOT_ENGINE_COUNT``: one
+serves ``SNAPSHOT_SERVER_SOCKET``, the others ``<socket>.engine1`` and up, and
+the supervisor sends each call to all of them.
+
 Compatibility: headers the server does not know and any request body are
 ignored, and a route it does not serve answers ``404``. A later version adds
 routes beside these, such as ``/v2/snapshot/pause``, so a caller learns which
@@ -33,10 +37,13 @@ import os
 import sys
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
 import h11
+
+if sys.platform != "win32":
+    import fcntl
 
 logger = logging.getLogger("baseten.bdn.snapshot")
 
@@ -61,6 +68,12 @@ READ_CHUNK_BYTES = 4096
 # sun_path holds 108 bytes on Linux, including the terminating NUL.
 MAX_SOCKET_PATH_BYTES = 107
 PROBE_TIMEOUT_SEC = 1.0
+# The number of engine processes in the container, each serving its own hook
+# socket; the supervisor calls every one of them.
+ENGINE_COUNT_ENV = "SNAPSHOT_ENGINE_COUNT"
+# Bounds the wait for another engine process that is choosing its hook socket.
+START_LOCK_WAIT_SEC = 15.0
+START_LOCK_POLL_SEC = 0.05
 _WINDOWS_UNSUPPORTED = "the snapshot hooks need a Unix socket, so Linux or macOS"
 
 _REASONS = {
@@ -158,42 +171,49 @@ class Listener:
     """A bound hook socket and the requests it is answering."""
 
     def __init__(
-        self, server: asyncio.Server, socket_path: str, requests: set[asyncio.Task]
+        self,
+        server: asyncio.Server,
+        socket_path: str,
+        lock_path: str,
+        requests: set[asyncio.Task],
     ) -> None:
         self._server = server
         self._socket_path = socket_path
+        self._lock_path = lock_path
         self._requests = requests
 
+    @property
+    def socket_path(self) -> str:
+        return self._socket_path
+
     async def close(self) -> None:
-        """Stops accepting, ends the requests in progress, such as a ready
-        request still waiting, and removes the socket file."""
-        self._server.close()
-        for request in list(self._requests):
-            request.cancel()
-        await asyncio.gather(*self._requests, return_exceptions=True)
-        # Until every connection has closed, a loop that stops leaves one whose
-        # cleanup then fails when it is garbage collected.
-        await self._server.wait_closed()
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self._socket_path)
+        """Removes the socket file, stops accepting and ends the requests in
+        progress, such as a ready request still waiting."""
+        try:
+            # listen() leaves a path alone while its server listens, so under
+            # the lock the file is still this listener's until the server stops.
+            async with _socket_lock(self._lock_path):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self._socket_path)
+                self._server.close()
+        finally:
+            # Also when the lock could not be taken.
+            self._server.close()
+            for request in list(self._requests):
+                request.cancel()
+            await asyncio.gather(*self._requests, return_exceptions=True)
+            # Until every connection has closed, a loop that stops leaves one
+            # whose cleanup then fails when it is garbage collected.
+            await self._server.wait_closed()
 
 
 async def listen(socket_path: str, routes: Mapping[tuple[str, str], Route]) -> Listener:
+    """Serves ``routes`` on ``socket_path``, or, when another engine process of
+    the container serves it, on the first free ``<socket_path>.engine<N>``
+    within ``SNAPSHOT_ENGINE_COUNT``."""
     if sys.platform == "win32":
         raise SnapshotError(_WINDOWS_UNSUPPORTED)
-    if len(os.fsencode(socket_path)) > MAX_SOCKET_PATH_BYTES:
-        raise SnapshotError(
-            f"{socket_path} is longer than {MAX_SOCKET_PATH_BYTES} bytes, "
-            "the limit of a Unix socket path"
-        )
-    if await _accepts_connections(socket_path):
-        raise SnapshotError(
-            f"{socket_path} is already served: a container runs one hook server, "
-            "and its pause and resume cover every process in the container"
-        )
-    # A socket file nobody listens on was left by a process that exited.
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(socket_path)
+    _check_length(socket_path)
     requests: set[asyncio.Task] = set()
 
     async def handle(
@@ -208,8 +228,89 @@ async def listen(socket_path: str, routes: Mapping[tuple[str, str], Route]) -> L
         finally:
             requests.discard(request)
 
-    server = await asyncio.start_unix_server(handle, socket_path)
-    return Listener(server, socket_path, requests)
+    # One engine process at a time chooses and binds, or removes, a socket: one
+    # that probed a path between another's unlink and bind would unlink that
+    # process's socket.
+    lock_path = f"{socket_path}.lock"
+    async with _socket_lock(lock_path):
+        path = await _free_socket_path(socket_path)
+        # A socket file nobody listens on was left by a process that exited.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        server = await asyncio.start_unix_server(handle, path)
+    return Listener(server, path, lock_path, requests)
+
+
+@contextlib.asynccontextmanager
+async def _socket_lock(lock_path: str) -> AsyncIterator[None]:
+    lock = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        await _lock(lock, lock_path)
+        yield
+    finally:
+        os.close(lock)
+
+
+async def _lock(lock: int, lock_path: str) -> None:
+    if sys.platform == "win32":
+        raise SnapshotError(_WINDOWS_UNSUPPORTED)
+    deadline = time.monotonic() + START_LOCK_WAIT_SEC
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise SnapshotError(
+                    f"another process held {lock_path} for {START_LOCK_WAIT_SEC:g}s "
+                    "while it chose or removed its hook socket"
+                ) from None
+            await asyncio.sleep(START_LOCK_POLL_SEC)
+
+
+async def _free_socket_path(socket_path: str) -> str:
+    if not await _accepts_connections(socket_path):
+        return socket_path
+    count = engine_count()
+    if count == 1:
+        raise SnapshotError(
+            f"{socket_path} is already served. Each engine process in a container "
+            f"runs one hook server, and {ENGINE_COUNT_ENV} is 1: set it to the "
+            "number of engine processes"
+        )
+    for number in range(1, count):
+        path = f"{socket_path}.engine{number}"
+        _check_length(path)
+        if not await _accepts_connections(path):
+            return path
+    raise SnapshotError(
+        f"{socket_path} is already served, and so are its engine sockets 1 to "
+        f"{count - 1}: {ENGINE_COUNT_ENV}={count} is lower than the number of "
+        "engine processes"
+    )
+
+
+def engine_count() -> int:
+    """How many engine processes the container runs, each with its own hook
+    server: ``SNAPSHOT_ENGINE_COUNT``, 1 when unset."""
+    value = os.environ.get(ENGINE_COUNT_ENV, "1")
+    try:
+        count = int(value)
+    except ValueError:
+        count = 0
+    if count < 1:
+        raise SnapshotError(
+            f"{ENGINE_COUNT_ENV} must be a positive integer, got {value!r}"
+        )
+    return count
+
+
+def _check_length(socket_path: str) -> None:
+    if len(os.fsencode(socket_path)) > MAX_SOCKET_PATH_BYTES:
+        raise SnapshotError(
+            f"{socket_path} is longer than {MAX_SOCKET_PATH_BYTES} bytes, "
+            "the limit of a Unix socket path"
+        )
 
 
 async def _serve(

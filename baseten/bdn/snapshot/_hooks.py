@@ -52,7 +52,9 @@ class AsyncHookServer:
     that raises or runs over fails the snapshot: the container restarts and
     loads the model from scratch.
 
-    A container runs one hook server. Where the container has no
+    Each engine process in a container runs one hook server. With several,
+    such as one vLLM server per model, set ``SNAPSHOT_ENGINE_COUNT`` to their
+    number. Where the container has no
     ``SNAPSHOT_SERVER_SOCKET``, as with GPU snapshots off or outside Baseten,
     :meth:`start` logs one line and serves nothing, so the same code runs
     everywhere.
@@ -132,7 +134,7 @@ class AsyncHookServer:
         self._loop = asyncio.get_running_loop()
         self._pid = os.getpid()
         self._listener = await listen(socket_path, self._hooks.routes())
-        logger.info("serving the snapshot hooks on %s", socket_path)
+        logger.info("serving the snapshot hooks on %s", self._listener.socket_path)
 
 
 class HookServer:
@@ -148,7 +150,9 @@ class HookServer:
     the same time limits: pause once before the capture, resume after it and
     after each restore.
 
-    A container runs one hook server. Where the container has no
+    Each engine process in a container runs one hook server. With several,
+    such as one vLLM server per model, set ``SNAPSHOT_ENGINE_COUNT`` to their
+    number. Where the container has no
     ``SNAPSHOT_SERVER_SOCKET``, as with GPU snapshots off or outside Baseten,
     :meth:`start` logs one line and serves nothing, so the same code runs
     everywhere.
