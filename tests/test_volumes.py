@@ -6,9 +6,10 @@ import os
 import shutil
 import stat
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, current_thread
 from typing import Any
 
 import httpx
@@ -27,6 +28,7 @@ from baseten.bdn.volumes import (
     VolumeEntryKind,
     VolumeEntryListing,
     VolumeError,
+    VolumeFileReader,
     VolumeIntegrityError,
     VolumeListing,
     VolumePathError,
@@ -43,6 +45,7 @@ from baseten.bdn.volumes import (
 )
 from baseten.bdn.volumes._cannery import OriginCredentials
 from baseten.bdn.volumes._materialize import ByteBudget
+from baseten.bdn.volumes._reader import _StreamingReader
 from tests.volume_fixtures import (
     API_HOST,
     API_KEY,
@@ -2182,6 +2185,113 @@ def chunk_requests(services: FakeServices) -> int:
     )
 
 
+def streaming(source: VolumeFileReader) -> _StreamingReader:
+    assert isinstance(source, _StreamingReader)
+    return source
+
+
+def test_volume_file_reader_is_abstract() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    with pytest.raises(TypeError, match="abstract"):
+        VolumeFileReader()  # type: ignore[abstract]
+    with services.client().open(f"{REF}/adapter/weights.bin") as source:
+        assert isinstance(source, VolumeFileReader)
+        assert source.entry.path == "/adapter/weights.bin"
+
+
+def test_one_client_pool_serves_every_pull_and_open_file(tmp_path: Path) -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client()
+    pool = volumes._executor
+    assert pool is not None
+
+    volumes.pull(REF, tmp_path / "a")
+    assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
+    volumes.pull(REF, tmp_path / "b")
+
+    assert volumes._executor is pool, "pulls and open files share the client's pool"
+    volumes.close()
+    with pytest.raises(RuntimeError, match="shutdown"):
+        pool.submit(print)
+
+
+def record_read_threads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """Names of the threads that read chunks from here on."""
+    threads: set[str] = set()
+    original = _client.Version.read_chunk
+
+    def read_chunk(self: Any, chunk: Any) -> bytes:
+        threads.add(current_thread().name)
+        return original(self, chunk)
+
+    monkeypatch.setattr(_client.Version, "read_chunk", read_chunk)
+    return threads
+
+
+def test_a_caller_pool_does_the_reads_and_outlives_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    threads = record_read_threads(monkeypatch)
+
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="caller") as pool:
+        volumes = services.client(executor_override=pool)
+        volumes.pull(REF, tmp_path / "out")
+        assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
+        volumes.close()
+        assert pool.submit(lambda: 1).result() == 1, "the client leaves it running"
+
+    assert threads and all(name.startswith("caller") for name in threads)
+
+
+def test_max_concurrency_one_reads_inline_with_no_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client(max_concurrency=1)
+    threads = record_read_threads(monkeypatch)
+
+    assert volumes._executor is None
+    volumes.pull(REF, tmp_path / "out")
+    assert (tmp_path / "out/adapter/weights.bin").read_bytes() == WEIGHTS
+    with volumes.open(f"{REF}/adapter/weights.bin") as source:
+        assert not streaming(source)._requested, "nothing is fetched ahead"
+        assert source.read() == WEIGHTS
+    assert threads == {current_thread().name}
+
+
+def test_a_failed_pull_settles_its_tasks_before_it_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volume = build_volume(sample_tree())
+    fourth = WEIGHTS[9000:12000]
+    volume.objects[full_key(_s3.digest_of(fourth))] = (b"x" * 3000, CHUNK)
+    services = FakeServices(volume)
+    running = 0
+    lock = Lock()
+    original = _client._Materializer._fetch_chunk
+
+    def fetch_chunk(self: Any, path: Path, chunk: Any) -> int:
+        nonlocal running
+        with lock:
+            running += 1
+        try:
+            if chunk.offset > 9000:
+                # Still writing when the corrupt fourth chunk fails the pull.
+                time.sleep(0.2)
+            return original(self, path, chunk)
+        finally:
+            with lock:
+                running -= 1
+
+    monkeypatch.setattr(_client._Materializer, "_fetch_chunk", fetch_chunk)
+
+    with pytest.raises(VolumeIntegrityError):
+        services.client(max_concurrency=4).pull(REF, tmp_path / "out")
+    assert running == 0, "no chunk write outlives the pull"
+    assert not (tmp_path / "out").exists()
+
+
 def test_read_bytes_and_text_return_one_verified_file_from_one_pinned_version() -> None:
     services = FakeServices(build_volume(sample_tree()))
     volumes = services.client()
@@ -2246,13 +2356,17 @@ def test_open_bounds_the_chunks_it_fetches_ahead() -> None:
     with services.client(max_bytes_in_flight=6000).open(
         f"{REF}/adapter/weights.bin"
     ) as source:
-        assert len(source._requested) == 1, "two copies of a 3000-byte chunk fill it"
+        assert len(streaming(source)._requested) == 1, (
+            "two copies of a 3000-byte chunk fill it"
+        )
         assert source.read() == WEIGHTS
 
     with services.client(max_bytes_in_flight=1).open(
         f"{REF}/adapter/weights.bin"
     ) as source:
-        assert len(source._requested) == 1, "a chunk over the bound is fetched alone"
+        assert len(streaming(source)._requested) == 1, (
+            "a chunk over the bound is fetched alone"
+        )
         assert source.read() == WEIGHTS
 
 
@@ -2416,5 +2530,5 @@ def test_open_reads_ahead_no_more_than_max_concurrency_chunks() -> None:
     with services.client(max_concurrency=2).open(
         f"{REF}/adapter/weights.bin"
     ) as source:
-        assert len(source._requested) == 2
+        assert len(streaming(source)._requested) == 2
         assert source.read() == WEIGHTS

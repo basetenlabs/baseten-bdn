@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self, TypeVar, overload
@@ -77,7 +77,7 @@ from baseten.bdn.volumes._models import (
     VolumeVersionDetail,
     VolumeVersionListing,
 )
-from baseten.bdn.volumes._reader import VolumeFileReader
+from baseten.bdn.volumes._reader import VolumeFileReader, _StreamingReader
 from baseten.bdn.volumes._ref import VolumeRef, VolumeRefLevel
 from baseten.bdn.volumes._version import Version, object_key
 
@@ -111,7 +111,7 @@ class VolumeClientOptions:
     """Cannery base URL; ``None`` uses the one the token response names."""
 
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
-    """In-flight object reads during a pull."""
+    """Object reads in flight at once across this client's pulls and open files; ``1`` reads inline, with no thread pool."""
 
     max_bytes_in_flight: int = DEFAULT_MAX_BYTES_IN_FLIGHT
     """Bound on chunk bytes buffered in memory during a pull, compressed and decoded copies included."""
@@ -156,6 +156,7 @@ class VolumeClient:
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         http_client_override: httpx.Client | None = None,
         management_client_override: ManagementClient | None = None,
+        executor_override: ThreadPoolExecutor | None = None,
         close_http_client_on_close: bool | None = None,
     ) -> None:
         """Create a volume client.
@@ -172,7 +173,9 @@ class VolumeClient:
             base_url_override: Baseten API base URL.
             bdn_endpoint_override: Cannery base URL, when not the one the
                 token response names.
-            max_concurrency: In-flight object reads during a pull.
+            max_concurrency: Object reads in flight at once across this
+                client's pulls and open files. ``1`` reads inline on the
+                calling thread, with no thread pool.
             max_bytes_in_flight: Bound on chunk bytes buffered in memory.
             request_timeout_sec: Read bound on one HTTP request to cannery
                 or the origin bucket.
@@ -181,6 +184,9 @@ class VolumeClient:
             management_client_override: Pre-configured baseten-python
                 :class:`ManagementClient` for the Baseten API; the caller owns
                 its lifetime.
+            executor_override: Thread pool for object reads in place of the
+                one this client creates; the caller owns its lifetime and
+                its size. Unused when ``max_concurrency`` is ``1``.
             close_http_client_on_close: Whether :meth:`close` closes the
                 clients. Defaults to ``True`` for clients created here and
                 ``False`` for overrides.
@@ -215,6 +221,16 @@ class VolumeClient:
             (self._owns_http_client and self._owns_management_client)
             if close_http_client_on_close is None
             else close_http_client_on_close
+        )
+        self._owns_executor = executor_override is None
+        self._executor = (
+            None
+            if max_concurrency == 1
+            else ThreadPoolExecutor(
+                max_workers=max_concurrency, thread_name_prefix="bdn-volume-read"
+            )
+            if executor_override is None
+            else executor_override
         )
         self._tokens: dict[tuple[str, str], CreateVolumeTokenResponse] = {}
         self._tokens_lock = threading.Lock()
@@ -426,11 +442,12 @@ class VolumeClient:
         version = self._open_version(parsed)
         contained = _manifest.ContainedPaths(version.manifest.entries)
         entry = contained.file_at(parsed.path)
-        return VolumeFileReader(
+        return _StreamingReader(
             version,
             _manifest.public_entry(entry),
             version.chunks(entry),
-            max_concurrency=self._options.max_concurrency,
+            executor=self._executor,
+            max_ahead=self._options.max_concurrency,
             max_bytes_in_flight=self._options.max_bytes_in_flight,
         )
 
@@ -536,7 +553,9 @@ class VolumeClient:
         root = staging or dest
         try:
             root.mkdir(parents=True, exist_ok=True)
-            materializer = _Materializer(version, root, layout, self._options)
+            materializer = _Materializer(
+                version, root, layout, self._options, self._executor
+            )
             written, file_count, chunks = materializer.run(manifest, selected)
             if staging is not None:
                 if dest.exists():
@@ -569,7 +588,9 @@ class VolumeClient:
         )
 
     def close(self) -> None:
-        """Close the HTTP clients this object owns."""
+        """Close the HTTP clients this object owns, and shut down its own thread pool."""
+        if self._executor is not None and self._owns_executor:
+            self._executor.shutdown(wait=True, cancel_futures=True)
         if self.close_http_client_on_close:
             self._http_client.close()
             self._management_client.close()
@@ -841,7 +862,7 @@ class _CredentialSource:
 
 
 class _Materializer:
-    """Writes one manifest below ``root``, fanning chunk reads out over a thread pool."""
+    """Writes one manifest below ``root``, fanning chunk reads out over the client's pool, or inline without one."""
 
     def __init__(
         self,
@@ -849,8 +870,10 @@ class _Materializer:
         root: Path,
         layout: _manifest.Layout,
         options: VolumeClientOptions,
+        executor: ThreadPoolExecutor | None,
     ) -> None:
         self._version = version
+        self._executor = executor
         self._root = root
         self._layout = layout
         self._options = options
@@ -925,18 +948,32 @@ class _Materializer:
         return _materialize.contained_join(self._root, self._dest(entry_path))
 
     def _fetch_files(self, files: Sequence[FileEntry]) -> tuple[int, int]:
+        pool = self._executor
+        if pool is None:
+            written = fetched = 0
+            for entry in files:
+                path, chunks = self._plan_file(entry)
+                written += sum(self._fetch_chunk(path, chunk) for chunk in chunks)
+                fetched += len(chunks)
+            return written, fetched
         # Chunkmap reads are planned on the pool and their chunks submitted as
         # each plan lands, so payload transfer starts before every chunkmap is
-        # in. Only the main thread submits, so no worker ever waits on another.
-        with ThreadPoolExecutor(max_workers=self._options.max_concurrency) as pool:
-            plans = [pool.submit(self._plan_file, entry) for entry in files]
-            fetches: list[Future[int]] = []
+        # in. Only the calling thread submits, so no worker ever waits on another.
+        plans = [pool.submit(self._plan_file, entry) for entry in files]
+        fetches: list[Future[int]] = []
+        try:
             for plan in as_completed(plans):
                 path, chunks = plan.result()
                 fetches.extend(
                     pool.submit(self._fetch_chunk, path, chunk) for chunk in chunks
                 )
             return sum(fetch.result() for fetch in fetches), len(fetches)
+        finally:
+            # The pool outlives this pull: settle every task before the caller
+            # removes the staging directory they write into.
+            for task in (*plans, *fetches):
+                task.cancel()
+            wait([*plans, *fetches])
 
     def _plan_file(self, entry: FileEntry) -> tuple[Path, list[ChunkEntry]]:
         chunks = self._version.chunks(entry)

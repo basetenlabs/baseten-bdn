@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import abc
 import io
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,22 +16,38 @@ from baseten.bdn.volumes._version import Version
 _ZEROS = bytes(1 << 20)
 
 
-class VolumeFileReader(io.BufferedIOBase):
-    """Reads one file of a volume version front to back, fetching chunks ahead of the reader.
+class VolumeFileReader(io.BufferedIOBase, abc.ABC):
+    """Reads one file of a volume version front to back.
 
-    Returned by :meth:`VolumeClient.open`. Every chunk is verified against its
-    recorded digest and length before any of its bytes are returned, so a
-    corrupt chunk raises from the ``read`` that would first have returned
-    them. Beyond the chunk being read, at most ``max_concurrency`` chunks are
-    in flight or fetched ahead, and they are also bounded by
-    ``max_bytes_in_flight``, charged twice per chunk for its stored and
-    decoded copies; a chunk larger than that is fetched alone. A slow reader
-    therefore holds a few chunks, not the pull's whole memory budget.
+    Returned by :meth:`VolumeClient.open`; not constructed directly. Every
+    chunk is verified against its recorded digest and length before any of its
+    bytes are returned, so a corrupt chunk raises from the ``read`` that would
+    first have returned them, and the stream closes itself.
 
     ``read``, ``read1``, ``readinto``, ``readline``, ``peek``, and iteration
     work; the stream is not seekable. It is not safe to share between threads.
-    Closing it cancels fetches that have not started and lets running ones
-    finish in the background; it never closes the :class:`VolumeClient`.
+    Closing it never closes the :class:`VolumeClient`.
+    """
+
+    @property
+    @abc.abstractmethod
+    def version_ref(self) -> VolumeRef:
+        """The volume pinned to the version being read."""
+
+    @property
+    @abc.abstractmethod
+    def entry(self) -> VolumeEntry:
+        """The file being read; its ``path`` is where any symlinks on the ref led."""
+
+
+class _StreamingReader(VolumeFileReader):
+    """Fetches chunks ahead of the reader on the client's pool, or inline without one.
+
+    Beyond the chunk being read, at most ``max_ahead`` chunks are in flight or
+    fetched ahead, and they are also bounded by ``max_bytes_in_flight``,
+    charged twice per chunk for its stored and decoded copies; a chunk larger
+    than that is fetched alone. Closing cancels fetches that have not started
+    and lets running ones finish in the background.
     """
 
     def __init__(
@@ -39,7 +56,8 @@ class VolumeFileReader(io.BufferedIOBase):
         entry: VolumeEntry,
         chunks: list[ChunkEntry],
         *,
-        max_concurrency: int,
+        executor: ThreadPoolExecutor | None,
+        max_ahead: int,
         max_bytes_in_flight: int,
     ) -> None:
         super().__init__()
@@ -49,11 +67,9 @@ class VolumeFileReader(io.BufferedIOBase):
         self._unrequested = deque(chunks)
         self._requested: deque[tuple[ChunkEntry, Future[bytes]]] = deque()
         self._requested_bytes = 0
+        self._executor = executor
+        self._max_ahead = max_ahead
         self._max_bytes_in_flight = max_bytes_in_flight
-        self._max_ahead = max_concurrency
-        self._pool = ThreadPoolExecutor(
-            max_workers=max_concurrency, thread_name_prefix="bdn-volume-read"
-        )
         self._current = memoryview(b"")
         self._position = 0
         self._produced = 0
@@ -62,12 +78,10 @@ class VolumeFileReader(io.BufferedIOBase):
 
     @property
     def version_ref(self) -> VolumeRef:
-        """The volume pinned to the version being read."""
         return self._version_ref
 
     @property
     def entry(self) -> VolumeEntry:
-        """The file being read; its ``path`` is where any symlinks on the ref led."""
         return self._entry
 
     def readable(self) -> bool:
@@ -110,7 +124,6 @@ class VolumeFileReader(io.BufferedIOBase):
         if not self.closed:
             for _, future in self._requested:
                 future.cancel()
-            self._pool.shutdown(wait=False, cancel_futures=True)
             self._requested.clear()
             self._unrequested.clear()
             self._current = memoryview(b"")
@@ -124,6 +137,8 @@ class VolumeFileReader(io.BufferedIOBase):
         return (self._entry.size or 0) - self._position
 
     def _request_ahead(self) -> None:
+        if self._executor is None:
+            return
         while self._unrequested:
             charge = 2 * self._unrequested[0].length
             if self._requested and (
@@ -133,26 +148,35 @@ class VolumeFileReader(io.BufferedIOBase):
                 return
             chunk = self._unrequested.popleft()
             self._requested.append(
-                (chunk, self._pool.submit(self._version.read_chunk, chunk))
+                (chunk, self._executor.submit(self._version.read_chunk, chunk))
             )
             self._requested_bytes += charge
 
     def _next_chunk(self) -> bool:
         """Make the next run of a hole or verified chunk current; ``False`` at the end of the file."""
-        hole_end = (
-            self._requested[0][0].offset if self._requested else self._entry.size or 0
+        upcoming = (
+            self._requested[0][0]
+            if self._requested
+            else self._unrequested[0]
+            if self._unrequested
+            else None
         )
+        hole_end = upcoming.offset if upcoming else self._entry.size or 0
         if self._produced < hole_end:
             run = min(hole_end - self._produced, len(_ZEROS))
             self._current = memoryview(_ZEROS)[:run]
             self._produced += run
             return True
-        if not self._requested:
+        if upcoming is None:
             return False
-        chunk, future = self._requested.popleft()
-        self._requested_bytes -= 2 * chunk.length
         try:
-            data = future.result()
+            if self._requested:
+                chunk, future = self._requested.popleft()
+                self._requested_bytes -= 2 * chunk.length
+                data = future.result()
+            else:
+                chunk = self._unrequested.popleft()
+                data = self._version.read_chunk(chunk)
         except BaseException:
             self.close()
             raise
