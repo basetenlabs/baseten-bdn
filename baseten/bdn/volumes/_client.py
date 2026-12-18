@@ -223,15 +223,9 @@ class VolumeClient:
             else close_http_client_on_close
         )
         self._owns_executor = executor_override is None
-        self._executor = (
-            None
-            if max_concurrency == 1
-            else ThreadPoolExecutor(
-                max_workers=max_concurrency, thread_name_prefix="bdn-volume-read"
-            )
-            if executor_override is None
-            else executor_override
-        )
+        self._executor = None if max_concurrency == 1 else executor_override
+        self._executor_lock = threading.Lock()
+        self._closed = False
         self._tokens: dict[tuple[str, str], CreateVolumeTokenResponse] = {}
         self._tokens_lock = threading.Lock()
         self._mint_lock = threading.Lock()
@@ -446,7 +440,7 @@ class VolumeClient:
             version,
             _manifest.public_entry(entry),
             version.chunks(entry),
-            executor=self._executor,
+            executor=self._read_executor(),
             max_ahead=self._options.max_concurrency,
             max_bytes_in_flight=self._options.max_bytes_in_flight,
         )
@@ -554,7 +548,7 @@ class VolumeClient:
         try:
             root.mkdir(parents=True, exist_ok=True)
             materializer = _Materializer(
-                version, root, layout, self._options, self._executor
+                version, root, layout, self._options, self._read_executor()
             )
             written, file_count, chunks = materializer.run(manifest, selected)
             if staging is not None:
@@ -587,10 +581,27 @@ class VolumeClient:
             duration_sec=duration,
         )
 
+    def _read_executor(self) -> ThreadPoolExecutor | None:
+        """The pool for object reads, made on first use; ``None`` reads inline."""
+        if self._options.max_concurrency == 1 or not self._owns_executor:
+            return self._executor
+        with self._executor_lock:
+            if self._closed:
+                raise RuntimeError("VolumeClient is closed")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._options.max_concurrency,
+                    thread_name_prefix="bdn-volume-read",
+                )
+            return self._executor
+
     def close(self) -> None:
         """Close the HTTP clients this object owns, and shut down its own thread pool."""
-        if self._executor is not None and self._owns_executor:
-            self._executor.shutdown(wait=True, cancel_futures=True)
+        with self._executor_lock:
+            self._closed = True
+            executor = self._executor if self._owns_executor else None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         if self.close_http_client_on_close:
             self._http_client.close()
             self._management_client.close()

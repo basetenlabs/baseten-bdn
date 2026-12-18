@@ -2203,10 +2203,11 @@ def test_volume_file_reader_is_abstract() -> None:
 def test_one_client_pool_serves_every_pull_and_open_file(tmp_path: Path) -> None:
     services = FakeServices(build_volume(sample_tree()))
     volumes = services.client()
-    pool = volumes._executor
-    assert pool is not None
+    assert volumes._executor is None, "no pool until the first read needs one"
 
     volumes.pull(REF, tmp_path / "a")
+    pool = volumes._executor
+    assert pool is not None
     assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
     volumes.pull(REF, tmp_path / "b")
 
@@ -2214,6 +2215,15 @@ def test_one_client_pool_serves_every_pull_and_open_file(tmp_path: Path) -> None
     volumes.close()
     with pytest.raises(RuntimeError, match="shutdown"):
         pool.submit(print)
+    with pytest.raises(RuntimeError, match="closed"):
+        volumes.open(f"{REF}/adapter/weights.bin")
+
+
+def test_a_client_that_never_reads_makes_no_pool() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client()
+    volumes.close()
+    assert volumes._executor is None
 
 
 def record_read_threads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
