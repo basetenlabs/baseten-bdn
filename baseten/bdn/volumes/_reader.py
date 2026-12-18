@@ -6,6 +6,7 @@ import abc
 import io
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Self
 
 from baseten.bdn.volumes._manifest import ChunkEntry
 from baseten.bdn.volumes._models import VolumeEntry
@@ -28,6 +29,15 @@ class VolumeFileReader(io.BufferedIOBase, abc.ABC):
     work; the stream is not seekable. It is not safe to share between threads.
     Closing it never closes the :class:`VolumeClient`.
     """
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        # Before Python 3.12 the io base classes skip abc's instantiation check.
+        if cls.__abstractmethods__:
+            missing = ", ".join(sorted(cls.__abstractmethods__))
+            raise TypeError(
+                f"Can't instantiate abstract class {cls.__name__} without {missing}"
+            )
+        return super().__new__(cls)
 
     @property
     @abc.abstractmethod
