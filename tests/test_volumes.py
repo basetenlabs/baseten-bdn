@@ -2199,6 +2199,7 @@ def test_volume_file_reader_is_abstract() -> None:
         assert source.entry.path == "/adapter/weights.bin"
 
 
+@posix_only
 def test_one_client_pool_serves_every_pull_and_open_file(tmp_path: Path) -> None:
     services = FakeServices(build_volume(sample_tree()))
     volumes = services.client()
@@ -2228,6 +2229,7 @@ def record_read_threads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     return threads
 
 
+@posix_only
 def test_a_caller_pool_does_the_reads_and_outlives_the_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2244,6 +2246,7 @@ def test_a_caller_pool_does_the_reads_and_outlives_the_client(
     assert threads and all(name.startswith("caller") for name in threads)
 
 
+@posix_only
 def test_max_concurrency_one_reads_inline_with_no_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2260,6 +2263,7 @@ def test_max_concurrency_one_reads_inline_with_no_pool(
     assert threads == {current_thread().name}
 
 
+@posix_only
 def test_a_failed_pull_settles_its_tasks_before_it_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
