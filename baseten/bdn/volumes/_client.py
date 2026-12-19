@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Self, TypeVar, overload
@@ -50,7 +50,6 @@ from baseten.bdn.volumes._errors import (
     VolumeAPIError,
     VolumeConnectionError,
     VolumeDestinationError,
-    VolumeIntegrityError,
     VolumeProtocolError,
     VolumeRefError,
     VolumeUnsupportedError,
@@ -78,7 +77,9 @@ from baseten.bdn.volumes._models import (
     VolumeVersionDetail,
     VolumeVersionListing,
 )
+from baseten.bdn.volumes._reader import VolumeFileReader, _StreamingReader
 from baseten.bdn.volumes._ref import VolumeRef, VolumeRefLevel
+from baseten.bdn.volumes._version import Version, object_key
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -110,7 +111,7 @@ class VolumeClientOptions:
     """Cannery base URL; ``None`` uses the one the token response names."""
 
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
-    """In-flight object reads during a pull."""
+    """Object reads in flight at once across this client's pulls and open files; ``1`` reads inline, with no thread pool."""
 
     max_bytes_in_flight: int = DEFAULT_MAX_BYTES_IN_FLIGHT
     """Bound on chunk bytes buffered in memory during a pull, compressed and decoded copies included."""
@@ -155,6 +156,7 @@ class VolumeClient:
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         http_client_override: httpx.Client | None = None,
         management_client_override: ManagementClient | None = None,
+        executor_override: ThreadPoolExecutor | None = None,
         close_http_client_on_close: bool | None = None,
     ) -> None:
         """Create a volume client.
@@ -171,7 +173,9 @@ class VolumeClient:
             base_url_override: Baseten API base URL.
             bdn_endpoint_override: Cannery base URL, when not the one the
                 token response names.
-            max_concurrency: In-flight object reads during a pull.
+            max_concurrency: Object reads in flight at once across this
+                client's pulls and open files. ``1`` reads inline on the
+                calling thread, with no thread pool.
             max_bytes_in_flight: Bound on chunk bytes buffered in memory.
             request_timeout_sec: Read bound on one HTTP request to cannery
                 or the origin bucket.
@@ -180,6 +184,9 @@ class VolumeClient:
             management_client_override: Pre-configured baseten-python
                 :class:`ManagementClient` for the Baseten API; the caller owns
                 its lifetime.
+            executor_override: Thread pool for object reads in place of the
+                one this client creates; the caller owns its lifetime and
+                its size. Unused when ``max_concurrency`` is ``1``.
             close_http_client_on_close: Whether :meth:`close` closes the
                 clients. Defaults to ``True`` for clients created here and
                 ``False`` for overrides.
@@ -215,6 +222,10 @@ class VolumeClient:
             if close_http_client_on_close is None
             else close_http_client_on_close
         )
+        self._owns_executor = executor_override is None
+        self._executor = None if max_concurrency == 1 else executor_override
+        self._executor_lock = threading.Lock()
+        self._closed = False
         self._tokens: dict[tuple[str, str], CreateVolumeTokenResponse] = {}
         self._tokens_lock = threading.Lock()
         self._mint_lock = threading.Lock()
@@ -397,6 +408,61 @@ class VolumeClient:
             ],
         )
 
+    def open(self, ref: str | VolumeRef) -> VolumeFileReader:
+        """Open the file ``ref`` names for reading, without writing anything to disk.
+
+        The ref's path must name a regular file, or a symlink that leads to
+        one inside the version; a head or tag is resolved once, and the
+        reader's ``version_ref`` pins what is read. The reader streams the
+        file in bounded memory; see :class:`VolumeFileReader`. Close it, or use
+        it as a context manager, to stop fetching early.
+
+        Raises:
+            VolumeRefError: ``ref`` carries no path, or only ``/``.
+            VolumePathError: The path names nothing, a directory, or a symlink
+                whose target escapes the version or leads to no file.
+            VolumeIntegrityError: The chunkmap failed its digest check; a
+                chunk that fails its check raises from the read that reaches it.
+            VolumeAPIError: The Baseten API or cannery rejected a request.
+            VolumeStorageError: The origin bucket refused an object read.
+            VolumeUnsupportedError: The volume uses slabmap files.
+        """
+        parsed = _volume_or_point(ref)
+        if parsed.path is None or parsed.path == "/":
+            raise VolumeRefError(
+                f"ref {parsed} names no file to read; add the path of a file within "
+                f"the version, as in '{parsed.without_path()}/config.json'"
+            )
+        version = self._open_version(parsed)
+        contained = _manifest.ContainedPaths(version.manifest.entries)
+        entry = contained.file_at(parsed.path)
+        return _StreamingReader(
+            version,
+            _manifest.public_entry(entry),
+            version.chunks(entry),
+            executor=self._read_executor(),
+            max_ahead=self._options.max_concurrency,
+            max_bytes_in_flight=self._options.max_bytes_in_flight,
+        )
+
+    def read_bytes(self, ref: str | VolumeRef) -> bytes:
+        """The whole verified content of the file ``ref`` names, held in memory.
+
+        Raises what :meth:`open` and reading do.
+        """
+        with self.open(ref) as source:
+            return source.read()
+
+    def read_text(
+        self, ref: str | VolumeRef, *, encoding: str = "utf-8", errors: str = "strict"
+    ) -> str:
+        """The file ``ref`` names, verified and then decoded with ``encoding`` and ``errors``.
+
+        Raises what :meth:`read_bytes` does, and :class:`UnicodeDecodeError`
+        when the bytes do not decode under ``errors="strict"``.
+        """
+        return self.read_bytes(ref).decode(encoding, errors)
+
     def pull(
         self,
         ref: str | VolumeRef,
@@ -481,7 +547,9 @@ class VolumeClient:
         root = staging or dest
         try:
             root.mkdir(parents=True, exist_ok=True)
-            materializer = _Materializer(version, root, layout, self._options)
+            materializer = _Materializer(
+                version, root, layout, self._options, self._read_executor()
+            )
             written, file_count, chunks = materializer.run(manifest, selected)
             if staging is not None:
                 if dest.exists():
@@ -513,8 +581,27 @@ class VolumeClient:
             duration_sec=duration,
         )
 
+    def _read_executor(self) -> ThreadPoolExecutor | None:
+        """The pool for object reads, made on first use; ``None`` reads inline."""
+        if self._options.max_concurrency == 1 or not self._owns_executor:
+            return self._executor
+        with self._executor_lock:
+            if self._closed:
+                raise RuntimeError("VolumeClient is closed")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._options.max_concurrency,
+                    thread_name_prefix="bdn-volume-read",
+                )
+            return self._executor
+
     def close(self) -> None:
-        """Close the HTTP clients this object owns."""
+        """Close the HTTP clients this object owns, and shut down its own thread pool."""
+        with self._executor_lock:
+            self._closed = True
+            executor = self._executor if self._owns_executor else None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         if self.close_http_client_on_close:
             self._http_client.close()
             self._management_client.close()
@@ -659,42 +746,40 @@ class VolumeClient:
 
     # builtins.list: the list() method shadows the builtin in this class body.
     def _list_namespaces(self) -> builtins.list[VolumeNamespace]:
-        items: list[VolumeNamespace] = []
-        request = api.GetVolumesNamespacesParams(limit=_PAGE_LIMIT)
-        while True:
-            page = self._api(
+        def page(
+            cursor: str | None,
+        ) -> tuple[builtins.list[str], api.PaginationResponse]:
+            request = api.GetVolumesNamespacesParams(limit=_PAGE_LIMIT, cursor=cursor)
+            response = self._api(
                 functools.partial(
                     self._management_client.api.get_volumes_namespaces, params=request
                 )
             )
-            items.extend(VolumeNamespace(name=name) for name in page.items)
-            if not page.pagination.has_more or page.pagination.cursor is None:
-                return items
-            request = api.GetVolumesNamespacesParams(
-                limit=_PAGE_LIMIT, cursor=page.pagination.cursor
-            )
+            return response.items, response.pagination
+
+        return [VolumeNamespace(name=name) for name in _paginate(page)]
 
     def _list_volumes(self, namespace: str) -> builtins.list[Volume]:
-        items: list[Volume] = []
-        request = api.GetVolumesParams(namespace=namespace, limit=_PAGE_LIMIT)
-        while True:
-            page = self._api(
+        def page(
+            cursor: str | None,
+        ) -> tuple[builtins.list[api.Volume], api.PaginationResponse]:
+            request = api.GetVolumesParams(
+                namespace=namespace, limit=_PAGE_LIMIT, cursor=cursor
+            )
+            response = self._api(
                 functools.partial(
                     self._management_client.api.get_volumes, params=request
                 )
             )
-            items.extend(_volume(volume) for volume in page.items)
-            if not page.pagination.has_more or page.pagination.cursor is None:
-                return items
-            request = api.GetVolumesParams(
-                namespace=namespace, limit=_PAGE_LIMIT, cursor=page.pagination.cursor
-            )
+            return response.items, response.pagination
 
-    def _open_version(self, ref: VolumeRef) -> _Version:
+        return [_volume(volume) for volume in _paginate(page)]
+
+    def _open_version(self, ref: VolumeRef) -> Version:
         """Resolve ``ref`` once and read the manifest of the version it names."""
         resolution = self._resolve(ref)
         store = self._object_store(ref, resolution)
-        return _Version(
+        return Version(
             ref=ref.pinned(resolution.resolved.origin_digest),
             org_id=resolution.resolved.org_id,
             store=store,
@@ -712,7 +797,7 @@ class VolumeClient:
         self, store: _s3.ObjectStore, ref: VolumeRef, resolution: ResolveResponse
     ) -> Manifest:
         resolved = resolution.resolved
-        key = _object_key(resolved.org_id, ref.namespace, resolved.target.relative_key)
+        key = object_key(resolved.org_id, ref.namespace, resolved.target.relative_key)
         document = self._fetch_manifest_document(
             store, key, resolved.origin_digest, expect_shard=False
         )
@@ -723,7 +808,7 @@ class VolumeClient:
                 shard_ref,
                 self._fetch_manifest_document(
                     store,
-                    _object_key(
+                    object_key(
                         resolved.org_id, ref.namespace, relative_key(shard_ref.digest)
                     ),
                     shard_ref.digest,
@@ -762,21 +847,6 @@ class VolumeClient:
         return document
 
 
-@dataclass(frozen=True)
-class _Version:
-    """One resolved version: its pin, where its objects live, and its manifest."""
-
-    ref: VolumeRef
-    """The volume pinned to this version, with no path."""
-
-    org_id: str
-    store: _s3.ObjectStore
-    manifest: Manifest
-
-    def key(self, relative_key: str) -> str:
-        return _object_key(self.org_id, self.ref.namespace, relative_key)
-
-
 class _CredentialSource:
     """Current origin credentials, re-resolved before they expire or when the bucket rejects them."""
 
@@ -803,17 +873,18 @@ class _CredentialSource:
 
 
 class _Materializer:
-    """Writes one manifest below ``root``, fanning chunk reads out over a thread pool."""
+    """Writes one manifest below ``root``, fanning chunk reads out over the client's pool, or inline without one."""
 
     def __init__(
         self,
-        version: _Version,
+        version: Version,
         root: Path,
         layout: _manifest.Layout,
         options: VolumeClientOptions,
+        executor: ThreadPoolExecutor | None,
     ) -> None:
         self._version = version
-        self._store = version.store
+        self._executor = executor
         self._root = root
         self._layout = layout
         self._options = options
@@ -888,107 +959,47 @@ class _Materializer:
         return _materialize.contained_join(self._root, self._dest(entry_path))
 
     def _fetch_files(self, files: Sequence[FileEntry]) -> tuple[int, int]:
+        pool = self._executor
+        if pool is None:
+            written = fetched = 0
+            for entry in files:
+                path, chunks = self._plan_file(entry)
+                written += sum(self._fetch_chunk(path, chunk) for chunk in chunks)
+                fetched += len(chunks)
+            return written, fetched
         # Chunkmap reads are planned on the pool and their chunks submitted as
         # each plan lands, so payload transfer starts before every chunkmap is
-        # in. Only the main thread submits, so no worker ever waits on another.
-        with ThreadPoolExecutor(max_workers=self._options.max_concurrency) as pool:
-            plans = [pool.submit(self._plan_file, entry) for entry in files]
-            fetches: list[Future[int]] = []
+        # in. Only the calling thread submits, so no worker ever waits on another.
+        plans = [pool.submit(self._plan_file, entry) for entry in files]
+        fetches: list[Future[int]] = []
+        try:
             for plan in as_completed(plans):
                 path, chunks = plan.result()
                 fetches.extend(
                     pool.submit(self._fetch_chunk, path, chunk) for chunk in chunks
                 )
             return sum(fetch.result() for fetch in fetches), len(fetches)
+        finally:
+            # The pool outlives this pull: settle every task before the caller
+            # removes the staging directory they write into.
+            for task in (*plans, *fetches):
+                task.cancel()
+            wait([*plans, *fetches])
 
     def _plan_file(self, entry: FileEntry) -> tuple[Path, list[ChunkEntry]]:
+        chunks = self._version.chunks(entry)
         path = self._join(entry.clean_path)
-        if isinstance(entry, ChunkFileEntry):
-            _materialize.create_file(path, entry.size)
-            # An empty file's chunk is the empty digest; nothing to fetch.
-            return path, [entry.chunk] if entry.chunk.length else []
-        if entry.is_binary:
-            chunks = self._read_binary_chain(entry)
-        else:
-            data = self._get_chunkmap_object(
-                entry.target.relative_key, entry.digest, binary=False
-            )
-            chunks = _manifest.parse_chunkmap(data, entry.size, sparse=entry.sparse)
         _materialize.create_file(path, entry.size)
-        return path, list(chunks)
-
-    def _get_chunkmap_object(
-        self, relative_key: str, digest: str, *, binary: bool
-    ) -> bytes:
-        """GET a chunkmap object; the writer may store one under a chunk Content-Type.
-
-        The format is the file record's (``binary``); its bytes must agree, which
-        parsing enforces (a ``CMAP`` magic or JSONL lines).
-        """
-        body, content_type = self._store.get(self._key(relative_key))
-        as_chunk = _s3.content_kind(content_type) == "chunk"
-        return _s3.decode_object(
-            body,
-            content_type,
-            expected_kind="chunk" if as_chunk else "chunkmap",
-            expected_digest=digest,
-            versions=("v2",) if binary and not as_chunk else ("v1",),
-        )
-
-    def _read_binary_chain(self, entry: ChunkmapFileEntry) -> list[ChunkEntry]:
-        """Follow a binary chunkmap's ``next`` links, head first, one GET per segment."""
-        assert entry.content_size is not None
-        segments: list[_manifest.BinarySegment] = []
-        seen: set[str] = set()
-        digest: str | None = entry.digest
-        key = entry.target.relative_key
-        while digest is not None:
-            if digest in seen:
-                raise VolumeProtocolError(f"chunkmap chain cycles back to {digest}")
-            if len(segments) >= _manifest.MAX_CHUNKMAP_SEGMENTS:
-                raise VolumeProtocolError(
-                    f"chunkmap chain has more than {_manifest.MAX_CHUNKMAP_SEGMENTS} segments"
-                )
-            seen.add(digest)
-            data = self._get_chunkmap_object(key, digest, binary=True)
-            if not segments and len(data) != entry.head_size:
-                raise VolumeProtocolError(
-                    f"head chunkmap segment is {len(data)} bytes, "
-                    f"the file record says {entry.head_size}"
-                )
-            segment = _manifest.parse_binary_segment(data)
-            segments.append(segment)
-            digest = segment.next_digest
-            if digest is not None:
-                key = relative_key(digest)
-        return list(
-            _manifest.join_binary_chain(
-                segments, entry.content_size, sparse=entry.sparse
-            )
-        )
+        return path, chunks
 
     def _fetch_chunk(self, path: Path, chunk: ChunkEntry) -> int:
-        # Compressed body and decoded bytes coexist until the write, so the
-        # budget is charged for both copies.
         charge = 2 * chunk.length
         self._budget.acquire(charge)
         try:
-            body, content_type = self._store.get(self._key(chunk.target.relative_key))
-            data = _s3.decode_object(
-                body, content_type, expected_kind="chunk", expected_digest=chunk.digest
-            )
-            del body
-            if len(data) != chunk.length:
-                raise VolumeIntegrityError(
-                    f"chunk {chunk.digest} is {len(data)} bytes, the record says {chunk.length}"
-                )
-            _materialize.write_at(path, chunk.offset, data)
+            _materialize.write_at(path, chunk.offset, self._version.read_chunk(chunk))
             return chunk.length
         finally:
             self._budget.release(charge)
-
-    def _key(self, relative_key: str) -> str:
-        return self._version.key(relative_key)
 
 
 def _parse(ref: str | VolumeRef) -> VolumeRef:
@@ -1013,6 +1024,26 @@ def _volume_or_point(ref: str | VolumeRef) -> VolumeRef:
 def _ref_include(ref: VolumeRef) -> list[str]:
     """A ref path narrows exactly as an include entry would; ``/`` narrows nothing."""
     return [ref.path.removeprefix("/")] if ref.path and ref.path != "/" else []
+
+
+def _paginate(
+    page: Callable[[str | None], tuple[list[_T], api.PaginationResponse]],
+) -> list[_T]:
+    """Every item across a cursor-paginated listing."""
+    items: list[_T] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    while True:
+        batch, pagination = page(cursor)
+        items.extend(batch)
+        if not pagination.has_more or pagination.cursor is None:
+            return items
+        if pagination.cursor in seen:
+            raise VolumeProtocolError(
+                f"Baseten API repeated pagination cursor {pagination.cursor!r}"
+            )
+        seen.add(pagination.cursor)
+        cursor = pagination.cursor
 
 
 def _refuse_recursive_inventory(recursive: bool, what: str) -> None:
@@ -1078,10 +1109,6 @@ def _version_fields(
         "tombstoned_at": version.tombstoned_at,
         "delete_after": version.delete_after,
     }
-
-
-def _object_key(org_id: str, namespace: str, relative_key: str) -> str:
-    return f"bdn/{org_id}/{namespace}/{relative_key}"
 
 
 def _staging_dir(dest: Path) -> Path:

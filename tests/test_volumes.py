@@ -6,9 +6,10 @@ import os
 import shutil
 import stat
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, current_thread
 from typing import Any
 
 import httpx
@@ -27,6 +28,7 @@ from baseten.bdn.volumes import (
     VolumeEntryKind,
     VolumeEntryListing,
     VolumeError,
+    VolumeFileReader,
     VolumeIntegrityError,
     VolumeListing,
     VolumePathError,
@@ -43,6 +45,7 @@ from baseten.bdn.volumes import (
 )
 from baseten.bdn.volumes._cannery import OriginCredentials
 from baseten.bdn.volumes._materialize import ByteBudget
+from baseten.bdn.volumes._reader import _StreamingReader
 from tests.volume_fixtures import (
     API_HOST,
     API_KEY,
@@ -2166,3 +2169,380 @@ def test_off_contract_inventory_is_a_protocol_error() -> None:
     services.versions = [api_version("b3:short")]
     with pytest.raises(VolumeProtocolError, match="unusable digest"):
         services.client().list_versions(VOLUME_REF)
+
+
+# --- single-file reads ------------------------------------------------------
+
+WEIGHTS = bytes(range(256)) * 64
+
+
+def chunk_requests(services: FakeServices) -> int:
+    """Object reads other than the manifest and chunkmaps."""
+    return sum(
+        1
+        for request in services.s3_requests()
+        if services.volume.objects[request.url.path.lstrip("/")][1].startswith(CHUNK)
+    )
+
+
+def streaming(source: VolumeFileReader) -> _StreamingReader:
+    assert isinstance(source, _StreamingReader)
+    return source
+
+
+def test_volume_file_reader_is_abstract() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    with pytest.raises(TypeError, match="abstract"):
+        VolumeFileReader()  # type: ignore[abstract]
+    with services.client().open(f"{REF}/adapter/weights.bin") as source:
+        assert isinstance(source, VolumeFileReader)
+        assert source.entry.path == "/adapter/weights.bin"
+
+
+@posix_only
+def test_one_client_pool_serves_every_pull_and_open_file(tmp_path: Path) -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client()
+    assert volumes._executor is None, "no pool until the first read needs one"
+
+    volumes.pull(REF, tmp_path / "a")
+    pool = volumes._executor
+    assert pool is not None
+    assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
+    volumes.pull(REF, tmp_path / "b")
+
+    assert volumes._executor is pool, "pulls and open files share the client's pool"
+    volumes.close()
+    with pytest.raises(RuntimeError, match="shutdown"):
+        pool.submit(print)
+    with pytest.raises(RuntimeError, match="closed"):
+        volumes.open(f"{REF}/adapter/weights.bin")
+
+
+def test_a_client_that_never_reads_makes_no_pool() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client()
+    volumes.close()
+    assert volumes._executor is None
+
+
+def record_read_threads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """Names of the threads that read chunks from here on."""
+    threads: set[str] = set()
+    original = _client.Version.read_chunk
+
+    def read_chunk(self: Any, chunk: Any) -> bytes:
+        threads.add(current_thread().name)
+        return original(self, chunk)
+
+    monkeypatch.setattr(_client.Version, "read_chunk", read_chunk)
+    return threads
+
+
+@posix_only
+def test_a_caller_pool_does_the_reads_and_outlives_the_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    threads = record_read_threads(monkeypatch)
+
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="caller") as pool:
+        volumes = services.client(executor_override=pool)
+        volumes.pull(REF, tmp_path / "out")
+        assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
+        volumes.close()
+        assert pool.submit(lambda: 1).result() == 1, "the client leaves it running"
+
+    assert threads and all(name.startswith("caller") for name in threads)
+
+
+@posix_only
+def test_max_concurrency_one_reads_inline_with_no_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client(max_concurrency=1)
+    threads = record_read_threads(monkeypatch)
+
+    assert volumes._executor is None
+    volumes.pull(REF, tmp_path / "out")
+    assert (tmp_path / "out/adapter/weights.bin").read_bytes() == WEIGHTS
+    with volumes.open(f"{REF}/adapter/weights.bin") as source:
+        assert not streaming(source)._requested, "nothing is fetched ahead"
+        assert source.read() == WEIGHTS
+    assert threads == {current_thread().name}
+
+
+@posix_only
+def test_a_failed_pull_settles_its_tasks_before_it_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volume = build_volume(sample_tree())
+    fourth = WEIGHTS[9000:12000]
+    volume.objects[full_key(_s3.digest_of(fourth))] = (b"x" * 3000, CHUNK)
+    services = FakeServices(volume)
+    running = 0
+    lock = Lock()
+    original = _client._Materializer._fetch_chunk
+
+    def fetch_chunk(self: Any, path: Path, chunk: Any) -> int:
+        nonlocal running
+        with lock:
+            running += 1
+        try:
+            if chunk.offset > 9000:
+                # Still writing when the corrupt fourth chunk fails the pull.
+                time.sleep(0.2)
+            return original(self, path, chunk)
+        finally:
+            with lock:
+                running -= 1
+
+    monkeypatch.setattr(_client._Materializer, "_fetch_chunk", fetch_chunk)
+
+    with pytest.raises(VolumeIntegrityError):
+        services.client(max_concurrency=4).pull(REF, tmp_path / "out")
+    assert running == 0, "no chunk write outlives the pull"
+    assert not (tmp_path / "out").exists()
+
+
+def test_read_bytes_and_text_return_one_verified_file_from_one_pinned_version() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client()
+
+    assert volumes.read_bytes(f"{REF}/adapter/config.json") == b'{"r": 16}\n'
+    assert volumes.read_text(f"{REF}/adapter/config.json") == '{"r": 16}\n'
+    assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
+    assert volumes.read_bytes(f"{REF}/adapter/hardlink-b") == b"shared inode\n"
+    assert len(services.resolve_requests()) == 4, "each read resolves once"
+
+    with volumes.open(f"{REF}/adapter/config.json") as source:
+        assert source.version_ref == pinned(services)
+        assert source.entry.path == "/adapter/config.json"
+        assert source.entry.size == 10 and source.entry.mode == 0o644
+        assert source.readable() and not source.seekable()
+
+
+def test_read_text_honors_encoding_and_errors() -> None:
+    services = FakeServices(build_volume({"latin.txt": File("café".encode("latin-1"))}))
+    volumes = services.client()
+
+    assert volumes.read_text(f"{REF}/latin.txt", encoding="latin-1") == "café"
+    assert volumes.read_text(f"{REF}/latin.txt", errors="replace") == "caf�"
+    with pytest.raises(UnicodeDecodeError):
+        volumes.read_text(f"{REF}/latin.txt")
+
+
+def test_open_streams_a_multi_chunk_file_in_order() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+
+    with services.client().open(f"{REF}/adapter/weights.bin") as source:
+        pieces = []
+        while piece := source.read(1000):
+            pieces.append(piece)
+        assert source.tell() == len(WEIGHTS)
+        assert source.read() == b"" and source.read1() == b""
+
+    assert b"".join(pieces) == WEIGHTS
+    assert [len(p) for p in pieces[:4]] == [1000, 1000, 1000, 1000], (
+        "a read spans chunk boundaries rather than stopping at them"
+    )
+    assert chunk_requests(services) == 6
+
+
+def test_open_supports_readinto_read1_and_readline_across_chunks() -> None:
+    text = b"".join(f"line {n}\n".encode() for n in range(20))
+    services = FakeServices(build_volume({"log.txt": File(text, chunk_size=5)}))
+    volumes = services.client()
+
+    with volumes.open(f"{REF}/log.txt") as source:
+        assert list(source) == text.splitlines(keepends=True)
+    with volumes.open(f"{REF}/log.txt") as source:
+        buffer = bytearray(12)
+        assert source.readinto(buffer) == 12 and bytes(buffer) == text[:12]
+        assert source.read1(100) == text[12:15], "read1 stops at the chunk's end"
+        assert source.readline() == b"ine 2\n"
+
+
+def test_open_bounds_the_chunks_it_fetches_ahead() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+
+    with services.client(max_bytes_in_flight=6000).open(
+        f"{REF}/adapter/weights.bin"
+    ) as source:
+        assert len(streaming(source)._requested) == 1, (
+            "two copies of a 3000-byte chunk fill it"
+        )
+        assert source.read() == WEIGHTS
+
+    with services.client(max_bytes_in_flight=1).open(
+        f"{REF}/adapter/weights.bin"
+    ) as source:
+        assert len(streaming(source)._requested) == 1, (
+            "a chunk over the bound is fetched alone"
+        )
+        assert source.read() == WEIGHTS
+
+
+def test_closing_a_stream_early_stops_fetching_and_keeps_the_client() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    volumes = services.client(max_bytes_in_flight=6000)
+
+    source = volumes.open(f"{REF}/adapter/weights.bin")
+    assert source.read(3000) == WEIGHTS[:3000]
+    source.close()
+
+    assert chunk_requests(services) <= 3, "chunks past the window are never read"
+    with pytest.raises(ValueError, match="closed"):
+        source.read()
+    assert volumes.read_bytes(f"{REF}/adapter/config.json") == b'{"r": 16}\n'
+
+
+def test_a_corrupt_chunk_raises_before_any_of_its_bytes_are_returned() -> None:
+    volume = build_volume(sample_tree())
+    fourth = WEIGHTS[9000:12000]
+    volume.objects[full_key(_s3.digest_of(fourth))] = (b"x" * 3000, CHUNK)
+    services = FakeServices(volume)
+
+    source = services.client().open(f"{REF}/adapter/weights.bin")
+    assert source.read(9000) == WEIGHTS[:9000]
+    with pytest.raises(VolumeIntegrityError, match="does not match"):
+        source.read(1)
+    assert source.closed, "a failed stream closes itself"
+
+    with pytest.raises(VolumeIntegrityError):
+        services.client().read_bytes(f"{REF}/adapter/weights.bin")
+
+
+@pytest.mark.parametrize("binary", [False, True], ids=["jsonl", "binary"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"a" * 1000 + bytes(1000) + b"b" * 500,
+        bytes(1000) + b"a" * 1000,
+        b"a" * 1000 + bytes(1500),
+    ],
+    ids=["inner-hole", "leading-hole", "trailing-hole"],
+)
+def test_open_reads_holes_as_zeros_without_fetching_them(
+    data: bytes, binary: bool
+) -> None:
+    tree: dict[str, File | Dir | Symlink] = {
+        "s.bin": File(data, chunk_size=1000, binary=binary, sparse=True)
+    }
+    services = FakeServices(build_volume(tree))
+    volumes = services.client()
+
+    assert volumes.read_bytes(f"{REF}/s.bin") == data
+    assert chunk_requests(services) == sum(
+        1 for start in range(0, len(data), 1000) if any(data[start : start + 1000])
+    )
+    with volumes.open(f"{REF}/s.bin") as source:
+        pieces = []
+        while piece := source.read(300):
+            pieces.append(piece)
+        assert b"".join(pieces) == data and source.tell() == len(data)
+
+
+def test_empty_files_read_without_an_object_read() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    assert services.client().read_bytes(f"{REF}/adapter/empty.marker") == b""
+    assert chunk_requests(services) == 0
+
+
+def test_open_follows_symlinks_inside_the_version() -> None:
+    services = FakeServices(
+        build_volume(
+            {
+                **sample_tree(),
+                "alias": Symlink("adapter/sub"),
+                "chain": Symlink("adapter/latest"),
+            }
+        )
+    )
+    volumes = services.client()
+
+    assert volumes.read_bytes(f"{REF}/adapter/latest") == WEIGHTS
+    assert volumes.read_bytes(f"{REF}/adapter/abs") == b'{"r": 16}\n'
+    assert volumes.read_bytes(f"{REF}/alias/note.txt") == b"read-only dir child\n"
+    with volumes.open(f"{REF}/chain") as source:
+        assert source.entry.path == "/adapter/weights.bin"
+        assert source.read() == WEIGHTS
+
+
+@pytest.mark.parametrize(
+    ("tree", "path", "error", "match"),
+    [
+        (None, "adapter", VolumePathError, "is a directory"),
+        (None, "adapter/sub/", VolumePathError, "is a directory"),
+        (None, "adapter/missing", VolumePathError, "no file at /adapter/missing"),
+        (
+            {"a/b.txt": File(b"b")},
+            "a",
+            VolumePathError,
+            "/a is a directory",
+        ),
+        (
+            {"d": Dir(), "to-dir": Symlink("d")},
+            "to-dir",
+            VolumePathError,
+            r"/to-dir \(resolved to /d\) is a directory",
+        ),
+        (
+            {"dangling": Symlink("nowhere")},
+            "dangling",
+            VolumePathError,
+            r"no file at /dangling \(resolved to /nowhere\)",
+        ),
+        (
+            {"up": Symlink("../../etc/passwd")},
+            "up",
+            VolumePathError,
+            "escapes the volume root",
+        ),
+    ],
+)
+def test_open_refuses_what_is_not_one_file(
+    tree: dict[str, File | Dir | Symlink] | None,
+    path: str,
+    error: type[Exception],
+    match: str,
+) -> None:
+    services = FakeServices(build_volume(tree or sample_tree()))
+    with pytest.raises(error, match=match):
+        services.client().open(f"{REF}/{path}")
+    assert chunk_requests(services) == 0
+
+
+@pytest.mark.parametrize("ref", [REF, f"{REF}/", VOLUME_REF, f"bdn:{NAMESPACE}"])
+def test_open_needs_a_path_to_a_file(ref: str) -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    with pytest.raises(VolumeRefError, match="names no file|names a namespace"):
+        services.client().read_bytes(ref)
+    assert services.requests == []
+
+
+def test_a_repeated_pagination_cursor_is_a_protocol_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = FakeServices(build_volume({}), namespaces=["alpha", "beta"])
+    monkeypatch.setattr(
+        services,
+        "_page",
+        lambda request, items: httpx.Response(
+            200,
+            json={"items": items[:1], "pagination": {"has_more": True, "cursor": "1"}},
+        ),
+    )
+    with pytest.raises(VolumeProtocolError, match="repeated pagination cursor"):
+        services.client().list()
+    assert len(services.inventory_requests()) == 2
+
+
+def test_open_reads_ahead_no_more_than_max_concurrency_chunks() -> None:
+    services = FakeServices(build_volume(sample_tree()))
+    with services.client(max_concurrency=2).open(
+        f"{REF}/adapter/weights.bin"
+    ) as source:
+        assert len(streaming(source)._requested) == 2
+        assert source.read() == WEIGHTS
