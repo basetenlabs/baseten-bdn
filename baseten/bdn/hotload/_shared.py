@@ -17,7 +17,14 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from baseten.bdn.hotload._client import HotLoadClient, _deadline, _out_of_time
+from baseten.bdn.hotload._client import (
+    Cancel,
+    HotLoadClient,
+    _deadline,
+    _is_cancelled,
+    _out_of_time,
+    _sleep_or_cancel,
+)
 from baseten.bdn.hotload._models import (
     AttachmentMode,
     AttachmentState,
@@ -29,8 +36,6 @@ from baseten.bdn.hotload._models import (
     HotLoadTimeoutError,
     VolumeAttachment,
 )
-from baseten.bdn.volumes._errors import VolumeRefError
-from baseten.bdn.volumes._ref import VolumeRef
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +44,7 @@ _COMMIT_IN_FLIGHT_POLL_SEC = 1.0
 _MIN_DETACH_RETRY_SEC = 0.1
 _DEFAULT_CLOSE_TIMEOUT_SEC = 10.0
 _ADOPT_LOOKUP_TIMEOUT_SEC = 2.0
+_ADOPT_RESERVE_FRACTION = 0.2
 _CLEANUP_TIMEOUT_SEC = 2.0
 
 
@@ -60,12 +66,14 @@ class SharedVolume:
         fail_open: bool,
         owns: bool,
         write_kwargs: dict[str, Any],
+        on_error: Callable[[HotLoadError], None] | None = None,
     ) -> None:
         self._client = client
         self._source, self._target = source, target
         self._attachment, self._writable = att, writable
         self._fallback_reason, self._fail_open = fallback_reason, fail_open
         self._owns_attachment, self._write_kwargs = owns, write_kwargs
+        self._on_error = on_error
         self._detached = self._closed = False
         self._lock = threading.Lock()
 
@@ -100,6 +108,7 @@ class SharedVolume:
         writable: bool = True,
         timeout_sec: float | None = None,
         fail_open: bool = True,
+        on_error: Callable[[HotLoadError], None] | None = None,
         if_missing: Literal["empty"] | None = "empty",
         claim_key: str | None = None,
         on_abort: Literal["recover", "discard"] | None = None,
@@ -110,12 +119,13 @@ class SharedVolume:
         """Attach *source* at *target* for shared read/write use.
 
         Falls back to read-only (setting :attr:`fallback_reason`) on HTTP 403,
-        ``PERMISSION_DENIED``, ``FORBIDDEN``, or ``CLAIM_HELD``. On
-        ``TARGET_IN_USE``, reuses or re-pins this pod's own ``READY`` attachment
-        of *source* without taking ownership or detaching other mounts. On
-        attach timeout, performs a short bounded lookup to adopt a matching
-        ``READY`` attachment. When *fail_open* is ``True`` (default), Hot Load
-        errors log a warning and return ``None`` instead of raising.
+        ``PERMISSION_DENIED``, ``FORBIDDEN``, or ``CLAIM_HELD`` (without
+        retrying ``CLAIM_HELD`` first). On ``TARGET_IN_USE``, reuses this pod's
+        own ``READY`` writable mount (taking ownership so :meth:`close` cleans
+        it up) or re-pins its own unfiltered read-only mount (without taking
+        ownership). On attach timeout, adopts a matching ``READY`` attachment
+        within *timeout_sec*. When *fail_open* is ``True`` (default), Hot Load
+        errors log a warning, invoke *on_error* if given, and return ``None``.
         """
         deadline = _deadline(client.options, timeout_sec)
         write_kwargs: dict[str, Any] = {
@@ -142,9 +152,20 @@ class SharedVolume:
             logger.warning(
                 "shared volume %s (%r) unavailable (%s%s)", source, target, err, prior
             )
+            if on_error is not None:
+                on_error(err)
             return None
         return cls(
-            client, source, target, att, is_rw, reason, fail_open, owns, write_kwargs
+            client,
+            source,
+            target,
+            att,
+            is_rw,
+            reason,
+            fail_open,
+            owns,
+            write_kwargs,
+            on_error=on_error,
         )
 
     def commit(
@@ -156,6 +177,8 @@ class SharedVolume:
         expect: Mapping[str, str | None] | None = None,
         timeout_sec: float | None = None,
         fail_open: bool | None = None,
+        poll_interval_sec: float | None = None,
+        cancel: Cancel | None = None,
     ) -> CommittedVersion | None:
         """Apply changes to the mount and publish them as a new version.
 
@@ -164,10 +187,12 @@ class SharedVolume:
         attaches a fresh writable mount of the source, re-runs *apply_changes*
         on the fresh path, and commits once more before giving up. Returns
         ``None`` when read-only, when *apply_changes* returns ``False``, or
-        when *fail_open* handles a Hot Load error.
+        when *fail_open* handles a Hot Load error (invoking *on_error* if set).
         """
         if isinstance(tags, str):
             raise TypeError("tags must be a sequence of tag names, not one string")
+        if poll_interval_sec is not None and poll_interval_sec <= 0:
+            raise ValueError("poll_interval_sec must be positive")
         deadline = _deadline(self._client.options, timeout_sec)
         tag = self._write_kwargs["tag"]
         commit_tags = (() if tag is None else (tag,)) if tags is None else tuple(tags)
@@ -180,6 +205,8 @@ class SharedVolume:
                     logger.info("skipping commit on read-only %s", self._target)
                     return None
                 att_id, mount_path = self._attachment.id, Path(self._attachment.path)
+            if _is_cancelled(cancel):
+                raise HotLoadTimeoutError(f"commit of {self._target!r} was cancelled")
             if not apply_changes(mount_path):
                 return None
             try:
@@ -189,12 +216,20 @@ class SharedVolume:
                     update_head=update_head,
                     expect=expect,
                     deadline=deadline,
+                    poll_interval_sec=poll_interval_sec,
+                    cancel=cancel,
                 )
             except HotLoadCommitError as err:
                 if not _is_ref_moved(err) or expect:
                     raise
                 return self._retry_after_ref_moved(
-                    att_id, apply_changes, commit_tags, update_head, deadline
+                    att_id,
+                    apply_changes,
+                    commit_tags,
+                    update_head,
+                    deadline,
+                    poll_interval_sec=poll_interval_sec,
+                    cancel=cancel,
                 )
         except HotLoadError as err:
             if not open_fail:
@@ -202,14 +237,25 @@ class SharedVolume:
             logger.warning(
                 "commit of %s (%r) failed: %s", self._source, self._target, err
             )
+            if self._on_error is not None:
+                self._on_error(err)
             return None
 
-    def close(self, *, timeout_sec: float | None = None) -> None:
+    def close(
+        self,
+        *,
+        timeout_sec: float | None = None,
+        poll_interval_sec: float | None = None,
+        cancel: Cancel | None = None,
+    ) -> None:
         """Best-effort detach of an owned attachment within *timeout_sec*.
 
         Defaults to a short bounded timeout, retries on ``COMMIT_IN_FLIGHT``,
-        never raises :class:`HotLoadError`, and can be retried after failure.
+        respects *poll_interval_sec* and *cancel*, never raises
+        :class:`HotLoadError`, and can be retried after failure.
         """
+        if poll_interval_sec is not None and poll_interval_sec <= 0:
+            raise ValueError("poll_interval_sec must be positive")
         bound = (
             min(self._client.options.request_timeout_sec, _DEFAULT_CLOSE_TIMEOUT_SEC)
             if timeout_sec is None
@@ -221,7 +267,15 @@ class SharedVolume:
             if self._detached or not self._owns_attachment:
                 return
             att_id = self._attachment.id
-        if _best_effort_detach(self._client, att_id, self._target, deadline):
+        if _best_effort_detach(
+            self._client,
+            att_id,
+            self._target,
+            deadline,
+            poll_interval_sec=poll_interval_sec,
+            cancel=cancel,
+            on_error=self._on_error,
+        ):
             with self._lock:
                 if self._attachment.id == att_id:
                     self._detached = True
@@ -239,12 +293,21 @@ class SharedVolume:
         commit_tags: tuple[str, ...],
         update_head: bool,
         deadline: float,
+        *,
+        poll_interval_sec: float | None,
+        cancel: Cancel | None,
     ) -> CommittedVersion | None:
         closed_err = HotLoadError(f"shared volume {self._target!r} is closed")
         with self._lock:
             if self._closed:
                 raise closed_err
-        _detach_with_retry(self._client, old_id, deadline)
+        _detach_with_retry(
+            self._client,
+            old_id,
+            deadline,
+            poll_interval_sec=poll_interval_sec,
+            cancel=cancel,
+        )
         with self._lock:
             self._detached, self._writable = True, False
             if self._closed:
@@ -257,6 +320,7 @@ class SharedVolume:
                 AttachmentMode.WRITABLE,
                 deadline,
                 self._write_kwargs,
+                cancel=cancel,
             )
         except HotLoadError:
             with self._lock:
@@ -272,13 +336,21 @@ class SharedVolume:
                 self._client,
                 fresh.id,
                 self._target,
-                time.monotonic() + _CLEANUP_TIMEOUT_SEC,
+                min(deadline, time.monotonic() + _CLEANUP_TIMEOUT_SEC),
+                poll_interval_sec=poll_interval_sec,
             )
             raise closed_err
+        if _is_cancelled(cancel):
+            raise HotLoadTimeoutError(f"commit of {self._target!r} was cancelled")
         if not apply_changes(Path(fresh.path)):
             return None
         return self._client._commit(
-            fresh.id, tags=commit_tags, update_head=update_head, deadline=deadline
+            fresh.id,
+            tags=commit_tags,
+            update_head=update_head,
+            deadline=deadline,
+            poll_interval_sec=poll_interval_sec,
+            cancel=cancel,
         )
 
 
@@ -296,7 +368,12 @@ def _open_attachment(
     while True:
         try:
             extra = write_kwargs if mode is AttachmentMode.WRITABLE else {}
-            att = _attach_or_adopt(client, source, target, mode, deadline, extra)
+            stop_on = (
+                _WRITE_REFUSAL_CODES if mode is AttachmentMode.WRITABLE else frozenset()
+            )
+            att = _attach_or_adopt(
+                client, source, target, mode, deadline, extra, stop_on_codes=stop_on
+            )
             return att, mode is AttachmentMode.WRITABLE, reason, True
         except HotLoadError as err:
             if isinstance(err, HotLoadAPIError):
@@ -319,12 +396,8 @@ def _open_attachment(
                     )
                     if existing is not None:
                         if existing.mode is AttachmentMode.WRITABLE:
-                            return (
-                                existing,
-                                mode is AttachmentMode.WRITABLE,
-                                reason,
-                                False,
-                            )
+                            is_rw = mode is AttachmentMode.WRITABLE
+                            return existing, is_rw, reason, is_rw
                         if not (existing.include or existing.exclude):
                             if mode is AttachmentMode.READ:
                                 return existing, False, reason, False
@@ -335,6 +408,7 @@ def _open_attachment(
                                 source,
                             )
                             policy = {"update_policy": existing.update_policy}
+                            # Never adopt the pre-existing un-repinned mount if re-pin times out.
                             repinned = _attach_or_adopt(
                                 client,
                                 source,
@@ -342,6 +416,7 @@ def _open_attachment(
                                 AttachmentMode.READ,
                                 deadline,
                                 policy,
+                                allow_adopt=False,
                             )
                             return repinned, False, reason, False
             if prior_err is not None:
@@ -356,24 +431,42 @@ def _attach_or_adopt(
     mode: AttachmentMode,
     deadline: float,
     extra: dict[str, Any],
+    *,
+    allow_adopt: bool = True,
+    stop_on_codes: frozenset[str] = frozenset(),
+    cancel: Cancel | None = None,
 ) -> VolumeAttachment:
-    # Check before sending so a skipped attach never adopts a pre-existing mount.
-    if time.monotonic() >= deadline:
+    if _is_cancelled(cancel):
+        raise HotLoadTimeoutError(f"attach of {source} ({target!r}) was cancelled")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         raise HotLoadTimeoutError(f"attach of {source} ({target!r}) ran out of time")
+    # Reserve a slice of the caller's deadline for adoption so total time stays <= timeout_sec.
+    attach_deadline = (
+        deadline - min(_ADOPT_LOOKUP_TIMEOUT_SEC, remaining * _ADOPT_RESERVE_FRACTION)
+        if allow_adopt
+        else deadline
+    )
     try:
         return client._attach(
-            source, target=target, mode=mode.value, deadline=deadline, **extra
+            source,
+            target=target,
+            mode=mode.value,
+            deadline=attach_deadline,
+            stop_on_codes=stop_on_codes,
+            cancel=cancel,
+            **extra,
         )
     except HotLoadAttachError as err:
-        _best_effort_detach(
-            client, err.attachment.id, target, time.monotonic() + _CLEANUP_TIMEOUT_SEC
-        )
+        cleanup_deadline = min(deadline, time.monotonic() + _CLEANUP_TIMEOUT_SEC)
+        if time.monotonic() < cleanup_deadline:
+            _best_effort_detach(client, err.attachment.id, target, cleanup_deadline)
         raise
     except HotLoadTimeoutError:
+        if not allow_adopt or _is_cancelled(cancel) or time.monotonic() >= deadline:
+            raise
         try:
-            atts = client._list_attachments(
-                deadline=time.monotonic() + _ADOPT_LOOKUP_TIMEOUT_SEC, max_retries=0
-            )
+            atts = client._list_attachments(deadline=deadline, max_retries=0)
         except HotLoadError:
             atts = ()
         if (adopted := _matching_ready(atts, target, source, mode=mode)) is not None:
@@ -392,7 +485,7 @@ def _matching_ready(
     if (
         att is None
         or att.state is not AttachmentState.READY
-        or not _same_source(att.source, source)
+        or _canonical_source(att.source) != _canonical_source(source)
     ):
         return None
     if mode is not None and (
@@ -404,44 +497,78 @@ def _matching_ready(
 
 
 def _detach_with_retry(
-    client: HotLoadClient, attachment_id: str, deadline: float
+    client: HotLoadClient,
+    attachment_id: str,
+    deadline: float,
+    *,
+    poll_interval_sec: float | None = None,
+    cancel: Cancel | None = None,
 ) -> None:
     while True:
+        if _is_cancelled(cancel):
+            raise HotLoadTimeoutError(f"detach of {attachment_id} was cancelled")
         try:
-            client._detach(attachment_id, deadline=deadline)
+            client._detach(attachment_id, deadline=deadline, cancel=cancel)
             return
         except HotLoadAPIError as err:
             if err.code == "NOT_FOUND" or err.status_code == 404:
                 return
             if err.code != "COMMIT_IN_FLIGHT":
                 raise
-            wait = (
-                _COMMIT_IN_FLIGHT_POLL_SEC
-                if err.retry_after_sec is None
-                else err.retry_after_sec
-            )
-            pause = max(client.options.retry_interval_sec, wait, _MIN_DETACH_RETRY_SEC)
+            if err.retry_after_sec is not None:
+                wait = max(err.retry_after_sec, _MIN_DETACH_RETRY_SEC)
+            elif poll_interval_sec is not None:
+                wait = poll_interval_sec
+            else:
+                wait = _COMMIT_IN_FLIGHT_POLL_SEC
+            pause = max(client.options.retry_interval_sec, wait)
             if _out_of_time(deadline, pause):
                 raise
-            time.sleep(pause)
+            if _sleep_or_cancel(pause, cancel):
+                raise HotLoadTimeoutError(f"detach of {attachment_id} was cancelled")
 
 
 def _best_effort_detach(
-    client: HotLoadClient, attachment_id: str, target: str, deadline: float
+    client: HotLoadClient,
+    attachment_id: str,
+    target: str,
+    deadline: float,
+    *,
+    poll_interval_sec: float | None = None,
+    cancel: Cancel | None = None,
+    on_error: Callable[[HotLoadError], None] | None = None,
 ) -> bool:
     try:
-        _detach_with_retry(client, attachment_id, deadline)
+        _detach_with_retry(
+            client,
+            attachment_id,
+            deadline,
+            poll_interval_sec=poll_interval_sec,
+            cancel=cancel,
+        )
         return True
     except HotLoadError as err:
         logger.warning("detach of %s (%r) failed: %s", attachment_id, target, err)
+        if on_error is not None:
+            on_error(err)
         return False
 
 
-def _same_source(existing: str, requested: str) -> bool:
-    try:
-        return VolumeRef.parse(existing) == VolumeRef.parse(requested)
-    except VolumeRefError:
-        return existing.strip() == requested.strip()
+def _canonical_source(text: str) -> str:
+    ref = text.strip()
+    if not ref.startswith("bdn:"):
+        return ref
+    ns, sep, tail = ref[4:].partition("/")
+    if not sep:
+        return f"bdn:{ns.lower()}"
+    vol_part, path_sep, path_tail = tail.partition("/")
+    if (at := vol_part.find("@")) >= 0:
+        vol_sel = f"{vol_part[:at].lower()}@{vol_part[at + 1 :].lower()}"
+    elif (colon := vol_part.find(":")) >= 0:
+        vol_sel = f"{vol_part[:colon].lower()}:{vol_part[colon + 1 :]}"
+    else:
+        vol_sel = vol_part.lower()
+    return f"bdn:{ns.lower()}/{vol_sel}{path_sep}{path_tail}"
 
 
 def _is_ref_moved(err: HotLoadCommitError) -> bool:

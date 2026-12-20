@@ -34,11 +34,13 @@ Wire contract (HTTP+JSON over the socket):
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import threading
 import time
 import uuid
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self, TypeVar
@@ -64,10 +66,13 @@ from baseten.bdn.hotload._models import (
     WriteStatus,
 )
 
+SOCKET_PATH_ENV = "BDN_HOTLOAD_SOCKET"
 DEFAULT_SOCKET_PATH = Path("/bdn/hotload.sock")
 DEFAULT_REQUEST_TIMEOUT_SEC = 600.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_INTERVAL_SEC = 0.1
+
+Cancel = threading.Event | Callable[[], bool]
 
 # httpx requires an absolute URL even when the transport is a Unix socket; the
 # host is never resolved, so any stable placeholder works.
@@ -155,7 +160,7 @@ class HotLoadClient:
     def __init__(
         self,
         *,
-        socket_path: str | Path = DEFAULT_SOCKET_PATH,
+        socket_path: str | Path | None = None,
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_interval_sec: float = DEFAULT_RETRY_INTERVAL_SEC,
@@ -165,7 +170,9 @@ class HotLoadClient:
         """Create a synchronous Hot Load client.
 
         Args:
-            socket_path: The pod's Hot Load socket.
+            socket_path: The pod's Hot Load socket. Defaults to the
+                ``BDN_HOTLOAD_SOCKET`` environment variable when set and
+                non-empty, otherwise ``/bdn/hotload.sock``.
             request_timeout_sec: Bound on one attach or detach; see
                 :attr:`HotLoadClientOptions.request_timeout_sec`.
             max_retries: Retries after the first attempt.
@@ -178,7 +185,7 @@ class HotLoadClient:
                 ``False`` for *http_client_override*.
         """
         self._options = HotLoadClientOptions(
-            socket_path=Path(socket_path),
+            socket_path=_resolve_socket_path(socket_path),
             request_timeout_sec=request_timeout_sec,
             max_retries=max_retries,
             retry_interval_sec=retry_interval_sec,
@@ -343,6 +350,8 @@ class HotLoadClient:
         write_buffer_bytes: int | None = None,
         privileged_xattrs: bool = False,
         deadline: float,
+        stop_on_codes: frozenset[str] = frozenset(),
+        cancel: Cancel | None = None,
     ) -> VolumeAttachment:
         request = _attach_request(
             source,
@@ -366,6 +375,8 @@ class HotLoadClient:
             json=request,
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
             deadline=deadline,
+            stop_on_codes=stop_on_codes,
+            cancel=cancel,
         )
         return _ready_attachment(
             _parse(VolumeAttachment, body), update_policy, stacklevel=4
@@ -380,6 +391,8 @@ class HotLoadClient:
         expect: Mapping[str, str | None] | None = None,
         timeout_sec: float | None = None,
         idempotency_key: str | None = None,
+        poll_interval_sec: float | None = None,
+        cancel: Cancel | None = None,
     ) -> CommittedVersion:
         """Publish a writable attachment's writes and return the version.
 
@@ -416,13 +429,18 @@ class HotLoadClient:
             idempotency_key: The key the commit is sent under, 1 to 256
                 ASCII characters. A fresh one when ``None``. Pass the key
                 from a :class:`HotLoadCommitTimeoutError` to resume.
+            poll_interval_sec: Pause between status polls while waiting for
+                the commit to settle. Clamped to the remaining deadline.
+            cancel: Optional :class:`threading.Event` or zero-arg predicate
+                returning ``True`` to abort waiting early.
 
         Raises:
             HotLoadCommitError: The mount reported the commit ``FAILED``, the
                 attachment itself turned ``FAILED`` during the wait, or the
                 mount reports a later commit's version.
-            HotLoadCommitTimeoutError: The call ran out of time or its request
-                was cut off. The commit may continue on the node.
+            HotLoadCommitTimeoutError: The call ran out of time, was cancelled,
+                or its request was cut off. The commit may continue on the
+                node.
             HotLoadAPIError: The daemon refused the commit, e.g.
                 ``NOT_WRITABLE`` or ``INVALID_TAG``.
         """
@@ -433,6 +451,8 @@ class HotLoadClient:
             expect=expect,
             deadline=_deadline(self._options, timeout_sec),
             idempotency_key=idempotency_key,
+            poll_interval_sec=poll_interval_sec,
+            cancel=cancel,
         )
 
     def _commit(
@@ -444,8 +464,13 @@ class HotLoadClient:
         expect: Mapping[str, str | None] | None = None,
         deadline: float,
         idempotency_key: str | None = None,
+        poll_interval_sec: float | None = None,
+        cancel: Cancel | None = None,
     ) -> CommittedVersion:
+        poll = _poll_interval(poll_interval_sec)
         key = _commit_key(idempotency_key)
+        if _is_cancelled(cancel):
+            raise _commit_cancelled(attachment_id, key)
         try:
             body = self._request(
                 "POST",
@@ -454,13 +479,16 @@ class HotLoadClient:
                 headers={_IDEMPOTENCY_HEADER: key},
                 idempotent=True,
                 deadline=deadline,
+                cancel=cancel,
             )
         except (HotLoadTimeoutError, HotLoadConnectionError) as error:
             raise _commit_cut_off(attachment_id, key, error) from error
         version = _commit_outcome(attachment_id, _parse(WriteStatus, body), tags)
         if version is not None:
             return version
-        return self._await_commit(attachment_id, key, tags, deadline)
+        return self._await_commit(
+            attachment_id, key, tags, deadline, poll_interval_sec=poll, cancel=cancel
+        )
 
     def list_attachments(self) -> list[VolumeAttachment]:
         """List this pod's attachments, including ``FAILED`` ones."""
@@ -495,8 +523,16 @@ class HotLoadClient:
         """
         self._detach(attachment_id)
 
-    def _detach(self, attachment_id: str, *, deadline: float | None = None) -> None:
-        self._request("DELETE", _volume_path(attachment_id), deadline=deadline)
+    def _detach(
+        self,
+        attachment_id: str,
+        *,
+        deadline: float | None = None,
+        cancel: Cancel | None = None,
+    ) -> None:
+        self._request(
+            "DELETE", _volume_path(attachment_id), deadline=deadline, cancel=cancel
+        )
 
     def healthy(self) -> bool:
         """Whether the pod's Hot Load daemon answers on its socket right now.
@@ -524,9 +560,18 @@ class HotLoadClient:
         self.close()
 
     def _await_commit(
-        self, attachment_id: str, key: str, tags: Sequence[str], deadline: float
+        self,
+        attachment_id: str,
+        key: str,
+        tags: Sequence[str],
+        deadline: float,
+        *,
+        poll_interval_sec: float,
+        cancel: Cancel | None = None,
     ) -> CommittedVersion:
         while True:
+            if _is_cancelled(cancel):
+                raise _commit_cancelled(attachment_id, key)
             write: WriteStatus | None = None
             failure: HotLoadError | None = None
             try:
@@ -536,6 +581,7 @@ class HotLoadClient:
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
                     deadline=deadline,
                     check_deadline=False,
+                    cancel=cancel,
                 )
                 write = _polled_write(_parse(VolumeAttachment, body), key)
             except HotLoadError as error:
@@ -544,7 +590,9 @@ class HotLoadClient:
             if version is not None:
                 return version
             _check_commit_deadline(attachment_id, key, deadline, failure)
-            time.sleep(_COMMIT_POLL_INTERVAL_SEC)
+            sleep_sec = min(poll_interval_sec, max(deadline - time.monotonic(), 0.0))
+            if _sleep_or_cancel(sleep_sec, cancel):
+                raise _commit_cancelled(attachment_id, key)
 
     def _request(
         self,
@@ -558,11 +606,17 @@ class HotLoadClient:
         idempotent: bool = False,
         deadline: float | None = None,
         check_deadline: bool = True,
+        stop_on_codes: frozenset[str] = frozenset(),
+        cancel: Cancel | None = None,
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
         attempt = 0
         in_flight: HotLoadAPIError | None = None
         while True:
+            if _is_cancelled(cancel):
+                raise HotLoadTimeoutError(
+                    f"Hot Load {method} through {self._options.socket_path} was cancelled."
+                )
             if check_deadline and deadline is not None and time.monotonic() >= deadline:
                 raise HotLoadTimeoutError(
                     f"Hot Load {method} through {self._options.socket_path} ran out of time."
@@ -571,8 +625,14 @@ class HotLoadClient:
             pause = self._options.retry_interval_sec
             timeout = _attempt_timeout(self._options, timeout_sec, deadline)
             try:
-                response = self._http_client.request(
-                    method, path, json=json, headers=headers, timeout=timeout
+                response = _send_bounded(
+                    self._http_client,
+                    method,
+                    path,
+                    json=json,
+                    headers=headers,
+                    timeout=timeout,
+                    deadline=deadline,
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
@@ -587,14 +647,21 @@ class HotLoadClient:
             except HotLoadAPIError as error:
                 waiting = _waits_out(error, deadline)
                 pause = _retry_pause(self._options, error, timeout_sec, waiting)
-                if not error.retryable or _out_of_time(deadline, pause):
+                if (
+                    not error.retryable
+                    or error.code in stop_on_codes
+                    or _out_of_time(deadline, pause)
+                ):
                     raise
                 if waiting:
                     attempt -= 1
                     in_flight = error
                 elif attempt == attempts:
                     raise
-            time.sleep(pause)
+            if _sleep_or_cancel(pause, cancel):
+                raise HotLoadTimeoutError(
+                    f"Hot Load {method} through {self._options.socket_path} was cancelled."
+                )
 
 
 class AsyncHotLoadClient:
@@ -606,7 +673,7 @@ class AsyncHotLoadClient:
     def __init__(
         self,
         *,
-        socket_path: str | Path = DEFAULT_SOCKET_PATH,
+        socket_path: str | Path | None = None,
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_interval_sec: float = DEFAULT_RETRY_INTERVAL_SEC,
@@ -615,7 +682,7 @@ class AsyncHotLoadClient:
     ) -> None:
         """Create an asynchronous Hot Load client. Arguments as :class:`HotLoadClient`."""
         self._options = HotLoadClientOptions(
-            socket_path=Path(socket_path),
+            socket_path=_resolve_socket_path(socket_path),
             request_timeout_sec=request_timeout_sec,
             max_retries=max_retries,
             retry_interval_sec=retry_interval_sec,
@@ -696,8 +763,10 @@ class AsyncHotLoadClient:
         expect: Mapping[str, str | None] | None = None,
         timeout_sec: float | None = None,
         idempotency_key: str | None = None,
+        poll_interval_sec: float | None = None,
     ) -> CommittedVersion:
         """Publish a writable attachment's writes. See :meth:`HotLoadClient.commit`."""
+        poll = _poll_interval(poll_interval_sec)
         key = _commit_key(idempotency_key)
         deadline = _deadline(self._options, timeout_sec)
         try:
@@ -714,7 +783,9 @@ class AsyncHotLoadClient:
         version = _commit_outcome(attachment_id, _parse(WriteStatus, body), tags)
         if version is not None:
             return version
-        return await self._await_commit(attachment_id, key, tags, deadline)
+        return await self._await_commit(
+            attachment_id, key, tags, deadline, poll_interval_sec=poll
+        )
 
     async def list_attachments(self) -> list[VolumeAttachment]:
         """List this pod's attachments, including ``FAILED`` ones."""
@@ -756,7 +827,13 @@ class AsyncHotLoadClient:
         await self.close()
 
     async def _await_commit(
-        self, attachment_id: str, key: str, tags: Sequence[str], deadline: float
+        self,
+        attachment_id: str,
+        key: str,
+        tags: Sequence[str],
+        deadline: float,
+        *,
+        poll_interval_sec: float,
     ) -> CommittedVersion:
         while True:
             write: WriteStatus | None = None
@@ -776,7 +853,8 @@ class AsyncHotLoadClient:
             if version is not None:
                 return version
             _check_commit_deadline(attachment_id, key, deadline, failure)
-            await asyncio.sleep(_COMMIT_POLL_INTERVAL_SEC)
+            sleep_sec = min(poll_interval_sec, max(deadline - time.monotonic(), 0.0))
+            await asyncio.sleep(sleep_sec)
 
     async def _request(
         self,
@@ -803,8 +881,14 @@ class AsyncHotLoadClient:
             pause = self._options.retry_interval_sec
             timeout = _attempt_timeout(self._options, timeout_sec, deadline)
             try:
-                response = await self._http_client.request(
-                    method, path, json=json, headers=headers, timeout=timeout
+                response = await _async_send_bounded(
+                    self._http_client,
+                    method,
+                    path,
+                    json=json,
+                    headers=headers,
+                    timeout=timeout,
+                    deadline=deadline,
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
@@ -831,6 +915,112 @@ class AsyncHotLoadClient:
 
 class _AttachmentList(BaseModel):
     volumes: list[VolumeAttachment]
+
+
+def _resolve_socket_path(socket_path: str | Path | None) -> Path:
+    if socket_path is not None:
+        return Path(socket_path)
+    env = os.environ.get(SOCKET_PATH_ENV, "").strip()
+    return Path(env) if env else DEFAULT_SOCKET_PATH
+
+
+def _poll_interval(poll_interval_sec: float | None) -> float:
+    if poll_interval_sec is None:
+        return _COMMIT_POLL_INTERVAL_SEC
+    if poll_interval_sec <= 0:
+        raise ValueError("poll_interval_sec must be positive")
+    return poll_interval_sec
+
+
+def _is_cancelled(cancel: Cancel | None) -> bool:
+    if cancel is None:
+        return False
+    return cancel.is_set() if isinstance(cancel, threading.Event) else bool(cancel())
+
+
+def _sleep_or_cancel(seconds: float, cancel: Cancel | None) -> bool:
+    if _is_cancelled(cancel):
+        return True
+    if seconds <= 0:
+        return False
+    if isinstance(cancel, threading.Event):
+        return cancel.wait(seconds)
+    time.sleep(seconds)
+    return _is_cancelled(cancel)
+
+
+def _commit_cancelled(attachment_id: str, key: str) -> HotLoadCommitTimeoutError:
+    return HotLoadCommitTimeoutError(
+        f"Hot Load commit of {attachment_id} was cancelled." + _COMMIT_INTERRUPTED_HINT,
+        attachment_id,
+        key,
+    )
+
+
+def _send_bounded(
+    http_client: httpx.Client,
+    method: str,
+    path: str,
+    *,
+    json: Mapping[str, Any] | None,
+    headers: Mapping[str, str] | None,
+    timeout: httpx.Timeout,
+    deadline: float | None,
+) -> httpx.Response:
+    if deadline is None:
+        return http_client.request(
+            method, path, json=json, headers=headers, timeout=timeout
+        )
+    with http_client.stream(
+        method, path, json=json, headers=headers, timeout=timeout
+    ) as response:
+        chunks: list[bytes] = []
+        for chunk in response.iter_bytes():
+            if chunks and time.monotonic() >= deadline:
+                raise httpx.ReadTimeout(
+                    f"response body exceeded deadline on {method} {path}"
+                )
+            chunks.append(chunk)
+        content = b"".join(chunks)
+    return httpx.Response(
+        response.status_code,
+        headers=response.headers,
+        content=content,
+        request=response.request,
+    )
+
+
+async def _async_send_bounded(
+    http_client: httpx.AsyncClient,
+    method: str,
+    path: str,
+    *,
+    json: Mapping[str, Any] | None,
+    headers: Mapping[str, str] | None,
+    timeout: httpx.Timeout,
+    deadline: float | None,
+) -> httpx.Response:
+    if deadline is None:
+        return await http_client.request(
+            method, path, json=json, headers=headers, timeout=timeout
+        )
+    async with http_client.stream(
+        method, path, json=json, headers=headers, timeout=timeout
+    ) as response:
+        chunks: list[bytes] = []
+        async for chunk in response.aiter_bytes():
+            if chunks and time.monotonic() >= deadline:
+                raise httpx.ReadTimeout(
+                    f"response body exceeded deadline on {method} {path}"
+                )
+            chunks.append(chunk)
+        content = b"".join(chunks)
+    return httpx.Response(
+        response.status_code,
+        headers=response.headers,
+        content=content,
+        request=response.request,
+    )
 
 
 def _unix_socket_client(socket_path: Path, *, timeout_sec: float) -> httpx.Client:

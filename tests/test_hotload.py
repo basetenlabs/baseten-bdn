@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import pickle
+import threading
 import warnings
+from collections.abc import Iterator
 from typing import Any, Literal
 
 import httpx
@@ -1480,3 +1482,84 @@ async def test_unknown_effective_policy_is_a_protocol_error(asynchronous: bool) 
         else:
             sync_client(fake).attach(SOURCE, target="probe", update_policy="watch")
     assert len(fake.requests) == 1
+
+
+def test_default_client_honors_bdn_hotload_socket_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BDN_HOTLOAD_SOCKET", "/tmp/custom-hotload.sock")
+    with HotLoadClient() as client:
+        assert client.options.socket_path.as_posix() == "/tmp/custom-hotload.sock"
+    with HotLoadClient(socket_path="/tmp/override.sock") as explicit:
+        assert explicit.options.socket_path.as_posix() == "/tmp/override.sock"
+    async_cl = AsyncHotLoadClient()
+    assert async_cl.options.socket_path.as_posix() == "/tmp/custom-hotload.sock"
+    monkeypatch.setenv("BDN_HOTLOAD_SOCKET", "   ")
+    with HotLoadClient() as blank:
+        assert blank.options.socket_path.as_posix() == "/bdn/hotload.sock"
+
+
+def test_commit_clamps_poll_sleep_to_deadline_and_respects_poll_interval(
+    clock: list[float],
+) -> None:
+    fake = FakeTransport([Reply(202, COMMITTING), with_write(COMMITTING)])
+
+    with pytest.raises(HotLoadCommitTimeoutError):
+        sync_client(fake).commit(WRITABLE_ID, timeout_sec=0.25)
+
+    assert clock[0] == pytest.approx(0.25)
+    assert [r.method for r in fake.requests] == ["POST", "GET", "GET"]
+
+    fast = FakeTransport([Reply(202, COMMITTING), with_write(COMMITTING)])
+    clock[0] = 0.0
+    with pytest.raises(HotLoadCommitTimeoutError):
+        sync_client(fast).commit(WRITABLE_ID, timeout_sec=0.25, poll_interval_sec=0.1)
+
+    assert clock[0] == pytest.approx(0.25)
+    assert [r.method for r in fast.requests] == ["POST", "GET", "GET", "GET", "GET"]
+
+
+def test_commit_aborts_immediately_when_cancelled(clock: list[float]) -> None:
+    cancel = threading.Event()
+    polls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal polls
+        if request.method == "POST":
+            return httpx.Response(202, json=COMMITTING)
+        polls += 1
+        if polls == 2:
+            cancel.set()
+        return httpx.Response(200, json={**WRITABLE_ATTACHMENT, "write": COMMITTING})
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client)
+
+    with pytest.raises(HotLoadCommitTimeoutError, match="cancelled") as raised:
+        client.commit(
+            WRITABLE_ID, timeout_sec=30.0, poll_interval_sec=0.01, cancel=cancel
+        )
+
+    assert polls == 2
+    assert raised.value.idempotency_key
+
+
+def test_slow_drip_response_stream_aborts_at_deadline(clock: list[float]) -> None:
+    class SlowDrip(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b'{"id":'
+            clock[0] += 11.0
+            yield b'"too-late"}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(202, stream=SlowDrip())
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, request_timeout_sec=10.0)
+
+    with pytest.raises(HotLoadTimeoutError):
+        client.attach(SOURCE, target="probe")

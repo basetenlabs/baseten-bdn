@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -341,11 +344,22 @@ def test_open_repin_target_in_use_is_not_swallowed() -> None:
     assert [req.method for req in fake.requests] == ["POST", "GET", "POST"]
 
 
-def test_open_target_in_use_by_own_writable_attachment_reuses_without_taking_ownership() -> (
+def test_open_target_in_use_by_own_writable_attachment_reuses_and_detaches_on_close() -> (
     None
 ):
     fake = FakeTransport(
-        [TARGET_IN_USE, Reply(200, {"volumes": [WRITABLE_ATTACHMENT]})]
+        [
+            TARGET_IN_USE,
+            Reply(
+                200,
+                {
+                    "volumes": [
+                        {**WRITABLE_ATTACHMENT, "source": "bdn:Cache/Kernels:v1"}
+                    ]
+                },
+            ),
+            Reply(204),
+        ]
     )
 
     volume = SharedVolume.open(
@@ -357,8 +371,8 @@ def test_open_target_in_use_by_own_writable_attachment_reuses_without_taking_own
         assert volume.fallback_reason is None
         assert volume.attachment.id == WRITABLE_ID
 
-    # Reused pre-existing attachments are not detached on close.
-    assert [req.method for req in fake.requests] == ["POST", "GET"]
+    # Reused own writable mount takes ownership so close() cleans it up.
+    assert [req.method for req in fake.requests] == ["POST", "GET", "DELETE"]
 
 
 @pytest.mark.parametrize(
@@ -408,7 +422,7 @@ def test_open_repin_explicit_refusal_is_not_masked_by_existing_attachment() -> N
     assert [req.method for req in fake.requests] == ["POST", "GET", "POST"]
 
 
-def test_open_adopts_matching_ready_attachment_after_real_deadline_timeout(
+def test_open_adopts_matching_ready_attachment_within_timeout_budget(
     clock: list[float],
 ) -> None:
     seen_timeouts: list[tuple[str, float, float]] = []
@@ -417,9 +431,9 @@ def test_open_adopts_matching_ready_attachment_after_real_deadline_timeout(
         timeout = request.extensions["timeout"]
         seen_timeouts.append((request.method, timeout["read"], timeout["connect"]))
         if request.method == "POST":
-            # Simulate a real read timeout consuming the full open deadline.
             clock[0] += timeout["read"]
             raise httpx.ReadTimeout("lost attach response")
+        clock[0] += 0.5
         return httpx.Response(200, json={"volumes": [WRITABLE_ATTACHMENT]})
 
     http_client = httpx.Client(
@@ -434,11 +448,30 @@ def test_open_adopts_matching_ready_attachment_after_real_deadline_timeout(
     assert volume is not None
     assert volume.writable is True
     assert volume.attachment.id == WRITABLE_ID
-    assert clock[0] == 10.0
+    # Total elapsed time stays strictly within timeout_sec=10.0.
+    assert clock[0] <= 10.0
     assert seen_timeouts == [
-        ("POST", 10.0, 5.0),
+        ("POST", 8.0, 5.0),
         ("GET", 2.0, 2.0),
     ]
+
+
+def test_open_repin_timeout_does_not_adopt_unrepinned_mount() -> None:
+    fake = FakeTransport(
+        [
+            TARGET_IN_USE,
+            Reply(200, {"volumes": [READ_ATTACHMENT]}),
+            Reply(error=httpx.ReadTimeout("re-pin timed out")),
+            Reply(200, {"volumes": [READ_ATTACHMENT]}),
+        ]
+    )
+
+    with pytest.raises(HotLoadTimeoutError):
+        SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+        )
+
+    assert [req.method for req in fake.requests] == ["POST", "GET", "POST"]
 
 
 def test_open_timeout_does_not_adopt_non_matching_or_failed_attachment() -> None:
@@ -708,7 +741,7 @@ def test_open_respects_one_overall_deadline_and_clamps_connect_timeout(
 
     assert volume is not None
     assert volume.writable is False
-    assert seen == [(10.0, 5.0), (2.0, 2.0)]
+    assert seen == [(8.0, 5.0), (pytest.approx(1.6), pytest.approx(1.6))]
 
 
 def test_open_does_not_start_fallback_or_adopt_after_deadline_expires(
@@ -900,4 +933,173 @@ def test_open_and_commit_validate_arguments() -> None:
         volume.commit(lambda _: True, tags="v1")
     with pytest.raises(ValueError, match="timeout_sec"):
         volume.commit(lambda _: True, timeout_sec=-1)
+    with pytest.raises(ValueError, match="poll_interval_sec"):
+        volume.commit(lambda _: True, poll_interval_sec=0)
+    with pytest.raises(ValueError, match="poll_interval_sec"):
+        volume.close(poll_interval_sec=0)
     assert volume.attachment.mode is AttachmentMode.WRITABLE
+
+
+def test_hotload_import_does_not_import_volumes_dependencies() -> None:
+    code = (
+        "import sys, baseten.bdn.hotload; "
+        "forbidden = ['baseten.bdn.volumes', 'baseten.client', 'blake3', 'backports.zstd']; "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, loaded"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_open_claim_held_falls_back_immediately_without_retrying(
+    clock: list[float],
+) -> None:
+    short_claim = Reply(409, {**CLAIM_HELD.body, "retry_after_sec": 1})
+    fake = FakeTransport([short_claim, Reply(202, READ_ATTACHMENT)])
+
+    # Even with max_retries=2 and a large timeout, CLAIM_HELD falls back without sleeping.
+    volume = SharedVolume.open(
+        sync_client(fake, max_retries=2),
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        timeout_sec=60.0,
+    )
+
+    assert volume is not None
+    assert volume.writable is False
+    assert clock[0] == 0.0
+    assert [req.method for req in fake.requests] == ["POST", "POST"]
+    assert fake.requests[0].body["mode"] == "writable"
+    assert "mode" not in fake.requests[1].body
+
+
+def test_fail_open_surfaces_errors_to_on_error_callback(clock: list[float]) -> None:
+    open_errors: list[HotLoadError] = []
+    fake_open = FakeTransport([FORBIDDEN, READ_FORBIDDEN])
+    assert (
+        SharedVolume.open(
+            sync_client(fake_open),
+            SOURCE,
+            target="kernels",
+            tag="v1",
+            fail_open=True,
+            on_error=open_errors.append,
+        )
+        is None
+    )
+    assert len(open_errors) == 1
+    assert isinstance(open_errors[0], HotLoadAPIError)
+    assert open_errors[0].code == "FORBIDDEN"
+
+    # Also invoked on commit failure and best-effort close failure.
+    op_errors: list[HotLoadError] = []
+    fake_ops = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            Reply(202, write_block("failed", error="quota exceeded")),
+            COMMIT_IN_FLIGHT,
+        ]
+    )
+    vol = SharedVolume.open(
+        sync_client(fake_ops),
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=True,
+        on_error=op_errors.append,
+    )
+    assert vol is not None
+    assert vol.commit(lambda _: True) is None
+    vol.close(timeout_sec=0.5)
+    assert len(op_errors) == 2
+    assert isinstance(op_errors[0], HotLoadCommitError)
+    assert isinstance(op_errors[1], HotLoadAPIError)
+
+
+def test_commit_and_close_respect_poll_interval_and_cancel(
+    clock: list[float],
+) -> None:
+    cancel = threading.Event()
+    committing = write_block("committing")
+    polls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal polls
+        if request.method == "POST" and request.url.path == "/v1/hotload/volumes":
+            return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+        if request.method == "POST" and request.url.path.endswith(":commit"):
+            return httpx.Response(202, json=committing)
+        if request.method == "GET":
+            polls += 1
+            if polls == 2:
+                cancel.set()
+            return httpx.Response(
+                200, json={**WRITABLE_ATTACHMENT, "write": committing}
+            )
+        return httpx.Response(
+            409,
+            json={"code": "COMMIT_IN_FLIGHT", "message": "busy", "retryable": False},
+        )
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, retry_interval_sec=0)
+    errors: list[HotLoadError] = []
+    volume = SharedVolume.open(
+        client,
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=True,
+        on_error=errors.append,
+    )
+    assert volume is not None
+
+    assert (
+        volume.commit(
+            lambda _: True, timeout_sec=30.0, poll_interval_sec=0.01, cancel=cancel
+        )
+        is None
+    )
+    assert polls == 2
+    assert len(errors) == 1 and "cancelled" in str(errors[0])
+
+    # close() respects poll_interval_sec and callable cancel.
+    calls = 0
+
+    def stop_after_two() -> bool:
+        return calls >= 2
+
+    def close_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            409,
+            json={"code": "COMMIT_IN_FLIGHT", "message": "busy", "retryable": False},
+        )
+
+    close_client = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(close_handler), base_url="http://bdn.local"
+        ),
+        retry_interval_sec=0,
+    )
+    fake_vol = SharedVolume(
+        close_client,
+        SOURCE,
+        "kernels",
+        volume.attachment,
+        True,
+        None,
+        True,
+        True,
+        {"tag": "v1"},
+    )
+    clock[0] = 0.0
+    fake_vol.close(timeout_sec=5.0, poll_interval_sec=0.05, cancel=stop_after_two)
+    assert calls == 2
+    assert clock[0] == pytest.approx(0.05)
