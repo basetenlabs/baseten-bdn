@@ -10,10 +10,11 @@ detach with ``COMMIT_IN_FLIGHT`` retry.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -76,6 +77,7 @@ class SharedVolume:
         self._on_error = on_error
         self._detached = self._closed = False
         self._lock = threading.Lock()
+        self._commit_lock = threading.Lock()
 
     @property
     def path(self) -> Path:
@@ -185,9 +187,10 @@ class SharedVolume:
         Calls ``apply_changes(self.path)`` and commits only when it returns
         ``True``. On ``REF_MOVED`` without *expect*, detaches the stale mount,
         attaches a fresh writable mount of the source, re-runs *apply_changes*
-        on the fresh path, and commits once more before giving up. Returns
-        ``None`` when read-only, when *apply_changes* returns ``False``, or
-        when *fail_open* handles a Hot Load error (invoking *on_error* if set).
+        on the fresh path, and commits once more before giving up. Concurrent
+        commits run one at a time. Returns ``None`` when read-only, when
+        *apply_changes* returns ``False``, or when *fail_open* handles a Hot
+        Load error (invoking *on_error* if set).
         """
         if isinstance(tags, str):
             raise TypeError("tags must be a sequence of tag names, not one string")
@@ -198,39 +201,45 @@ class SharedVolume:
         commit_tags = (() if tag is None else (tag,)) if tags is None else tuple(tags)
         open_fail = self._fail_open if fail_open is None else fail_open
         try:
-            with self._lock:
-                if self._closed or self._detached:
-                    raise HotLoadError(f"shared volume {self._target!r} is closed")
-                if not self._writable:
-                    logger.info("skipping commit on read-only %s", self._target)
+            with _acquire_by(self._commit_lock, deadline, self._target):
+                with self._lock:
+                    if self._closed or self._detached:
+                        raise HotLoadError(f"shared volume {self._target!r} is closed")
+                    if not self._writable:
+                        logger.info("skipping commit on read-only %s", self._target)
+                        return None
+                    att_id, mount_path = (
+                        self._attachment.id,
+                        Path(self._attachment.path),
+                    )
+                if _is_cancelled(cancel):
+                    raise HotLoadTimeoutError(
+                        f"commit of {self._target!r} was cancelled"
+                    )
+                if not apply_changes(mount_path):
                     return None
-                att_id, mount_path = self._attachment.id, Path(self._attachment.path)
-            if _is_cancelled(cancel):
-                raise HotLoadTimeoutError(f"commit of {self._target!r} was cancelled")
-            if not apply_changes(mount_path):
-                return None
-            try:
-                return self._client._commit(
-                    att_id,
-                    tags=commit_tags,
-                    update_head=update_head,
-                    expect=expect,
-                    deadline=deadline,
-                    poll_interval_sec=poll_interval_sec,
-                    cancel=cancel,
-                )
-            except HotLoadCommitError as err:
-                if not _is_ref_moved(err) or expect:
-                    raise
-                return self._retry_after_ref_moved(
-                    att_id,
-                    apply_changes,
-                    commit_tags,
-                    update_head,
-                    deadline,
-                    poll_interval_sec=poll_interval_sec,
-                    cancel=cancel,
-                )
+                try:
+                    return self._client._commit(
+                        att_id,
+                        tags=commit_tags,
+                        update_head=update_head,
+                        expect=expect,
+                        deadline=deadline,
+                        poll_interval_sec=poll_interval_sec,
+                        cancel=cancel,
+                    )
+                except HotLoadCommitError as err:
+                    if not _is_ref_moved(err) or expect:
+                        raise
+                    return self._retry_after_ref_moved(
+                        att_id,
+                        apply_changes,
+                        commit_tags,
+                        update_head,
+                        deadline,
+                        poll_interval_sec=poll_interval_sec,
+                        cancel=cancel,
+                    )
         except HotLoadError as err:
             if not open_fail:
                 raise
@@ -352,6 +361,18 @@ class SharedVolume:
             poll_interval_sec=poll_interval_sec,
             cancel=cancel,
         )
+
+
+@contextlib.contextmanager
+def _acquire_by(lock: threading.Lock, deadline: float, target: str) -> Iterator[None]:
+    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise HotLoadTimeoutError(
+            f"commit of {target!r} timed out waiting for another commit"
+        )
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _open_attachment(

@@ -4,6 +4,7 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1103,3 +1104,116 @@ def test_commit_and_close_respect_poll_interval_and_cancel(
     fake_vol.close(timeout_sec=5.0, poll_interval_sec=0.05, cancel=stop_after_two)
     assert calls == 2
     assert clock[0] == pytest.approx(0.05)
+
+
+def test_concurrent_commits_serialize_ref_moved_reattach_and_close_detaches_fresh() -> (
+    None
+):
+    t1_in_apply = threading.Event()
+    t2_started = threading.Event()
+    t2_in_apply = threading.Event()
+    fresh_committed = threading.Event()
+    lock = threading.Lock()
+    state = {"deletes_old": 0, "attaches": 0, "deletes_fresh": 0}
+    seen_paths: dict[str, list[Path]] = {"t1": [], "t2": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path == "/v1/hotload/volumes":
+            with lock:
+                state["attaches"] += 1
+                n = state["attaches"]
+            if n == 1:
+                return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+            if n == 2:
+                return httpx.Response(202, json=FRESH_WRITABLE_ATTACHMENT)
+            return httpx.Response(409, json=TARGET_IN_USE.body)
+        if (
+            request.method == "POST"
+            and path == f"/v1/hotload/volumes/{WRITABLE_ID}:commit"
+        ):
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        if request.method == "DELETE" and path == f"/v1/hotload/volumes/{WRITABLE_ID}":
+            with lock:
+                state["deletes_old"] += 1
+                n = state["deletes_old"]
+            if n == 1:
+                return httpx.Response(204)
+            # Stale detach completes after T1 has installed fresh on the volume.
+            fresh_committed.wait(timeout=1.0)
+            return httpx.Response(404, json=NOT_FOUND.body)
+        if (
+            request.method == "POST"
+            and path == f"/v1/hotload/volumes/{FRESH_ID}:commit"
+        ):
+            fresh_committed.set()
+            return httpx.Response(202, json=COMMITTED_V2)
+        if request.method == "DELETE" and path == f"/v1/hotload/volumes/{FRESH_ID}":
+            with lock:
+                state["deletes_fresh"] += 1
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, retry_interval_sec=0)
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    def apply1(mount: Path) -> bool:
+        seen_paths["t1"].append(mount)
+        if len(seen_paths["t1"]) == 1:
+            t1_in_apply.set()
+            t2_started.wait(timeout=2.0)
+            t2_in_apply.wait(timeout=0.05)
+        return True
+
+    def apply2(mount: Path) -> bool:
+        t2_in_apply.set()
+        seen_paths["t2"].append(mount)
+        return True
+
+    results: list[CommittedVersion | None] = []
+    errors: list[HotLoadError] = []
+
+    def run(fn: Any) -> None:
+        try:
+            results.append(fn())
+        except HotLoadError as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run, args=(lambda: volume.commit(apply1),))
+    t1.start()
+    assert t1_in_apply.wait(timeout=2.0)
+    t2 = threading.Thread(
+        target=run,
+        args=(lambda: (t2_started.set(), volume.commit(apply2))[1],),
+    )
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    volume.close()
+
+    assert state["deletes_fresh"] == 1
+    assert errors == []
+    assert results == [VERSION_V2, VERSION_V2]
+    assert seen_paths["t2"] == [Path("/bdn/mounts/kernels-fresh")]
+
+
+def test_commit_waiting_on_another_commit_honours_its_timeout() -> None:
+    from baseten.bdn.hotload._shared import _acquire_by
+
+    lock = threading.Lock()
+    lock.acquire()
+    start = time.monotonic()
+    with (
+        pytest.raises(HotLoadTimeoutError, match="waiting for another commit"),
+        _acquire_by(lock, time.monotonic() + 0.2, "/seeds"),
+    ):
+        pass
+    assert time.monotonic() - start < 1.0
+    lock.release()

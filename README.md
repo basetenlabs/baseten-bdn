@@ -292,16 +292,21 @@ with HotLoadClient() as hotload:
 
 `SharedVolume.open` falls back to a read-only attach (setting
 `fallback_reason`) when write access is refused or another writer holds
-`CLAIM_HELD`, reuses or re-pins this pod's own attachment of the same source on
-`TARGET_IN_USE` without taking ownership or detaching another source or mode,
-and adopts a matching ready attachment after an attach timeout. By default
-(`fail_open=True`), Hot Load errors log a warning and return `None` so startup
-is not blocked; pass `fail_open=False` to raise instead. On `REF_MOVED` (when
-`expect` is not set), `commit` detaches the stale mount, attaches a fresh
-writable mount of the source, calls `apply_changes` again on the new mount
-path, and commits once more before giving up. `close` performs a best-effort
-detach with a short default timeout, retrying `COMMIT_IN_FLIGHT` within its
-deadline.
+`CLAIM_HELD`, and adopts a matching ready attachment after an attach timeout.
+On `TARGET_IN_USE`, it never detaches another source or mode: a writable open
+reuses and takes ownership of this pod's existing writable attachment of the
+same source (so a restarted process can commit and detach it), whereas a found
+unfiltered read-only attachment (reused or re-pinned) and any attachment reused
+by a read-only open or fallback are not owned. A read attach that the daemon
+answers by moving an existing read attachment of the same volume in place
+(`202`, same `id`) is treated as owned and detached on `close`. Use one
+`SharedVolume` per target at a time. By default (`fail_open=True`), Hot Load
+errors log a warning and return `None` so startup is not blocked; pass
+`fail_open=False` to raise instead. On `REF_MOVED` (when `expect` is not set),
+`commit` detaches the stale mount, attaches a fresh writable mount of the
+source, calls `apply_changes` again on the new mount path, and commits once
+more before giving up. `close` performs a best-effort detach with a short
+default timeout, retrying `COMMIT_IN_FLIGHT` within its deadline.
 
 ## GPU snapshot hooks
 

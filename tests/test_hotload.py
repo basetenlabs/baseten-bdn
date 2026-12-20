@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import pickle
 import threading
 import warnings
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any, Literal
 
 import httpx
@@ -1563,3 +1564,75 @@ def test_slow_drip_response_stream_aborts_at_deadline(clock: list[float]) -> Non
 
     with pytest.raises(HotLoadTimeoutError):
         client.attach(SOURCE, target="probe")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_slow_single_chunk_response_aborts_past_deadline(
+    asynchronous: bool, clock: list[float]
+) -> None:
+    payload = json.dumps(READY_ATTACHMENT).encode()
+
+    class SlowSyncBody(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            clock[0] += 11.0
+            yield payload
+
+    class SlowAsyncBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            clock[0] += 11.0
+            yield payload
+
+    if asynchronous:
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(202, stream=SlowAsyncBody())
+
+        async_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(async_handler), base_url="http://bdn.local"
+        )
+        client = AsyncHotLoadClient(
+            http_client_override=async_http, request_timeout_sec=10.0, max_retries=0
+        )
+        with pytest.raises(HotLoadTimeoutError):
+            await client.attach(SOURCE, target="probe")
+    else:
+
+        def sync_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(202, stream=SlowSyncBody())
+
+        sync_http = httpx.Client(
+            transport=httpx.MockTransport(sync_handler), base_url="http://bdn.local"
+        )
+        sync = HotLoadClient(
+            http_client_override=sync_http, request_timeout_sec=10.0, max_retries=0
+        )
+        with pytest.raises(HotLoadTimeoutError):
+            sync.attach(SOURCE, target="probe")
+
+
+def test_callable_cancel_polls_during_long_retry_after_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", sleep)
+
+    busy = Reply(503, {**UNAVAILABLE.body, "retry_after_sec": 30})
+    fake = FakeTransport([busy, Reply(202, COMMITTED)])
+
+    with pytest.raises(HotLoadCommitTimeoutError) as raised:
+        sync_client(fake, max_retries=2).commit(
+            WRITABLE_ID, timeout_sec=60.0, cancel=lambda: now[0] >= 0.25
+        )
+
+    assert isinstance(raised.value.__cause__, HotLoadTimeoutError)
+    assert "cancelled" in str(raised.value.__cause__)
+    assert now[0] == pytest.approx(0.3)
+    assert sleeps and all(s <= 0.1 for s in sleeps)
+    assert len(fake.requests) == 1

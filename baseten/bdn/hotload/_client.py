@@ -938,15 +938,28 @@ def _is_cancelled(cancel: Cancel | None) -> bool:
     return cancel.is_set() if isinstance(cancel, threading.Event) else bool(cancel())
 
 
+_CANCEL_POLL_SLICE_SEC = 0.1
+
+
 def _sleep_or_cancel(seconds: float, cancel: Cancel | None) -> bool:
     if _is_cancelled(cancel):
         return True
     if seconds <= 0:
         return False
+    if cancel is None:
+        time.sleep(seconds)
+        return False
     if isinstance(cancel, threading.Event):
         return cancel.wait(seconds)
-    time.sleep(seconds)
-    return _is_cancelled(cancel)
+    remaining = seconds
+    end = time.monotonic() + seconds
+    while remaining > 0:
+        step = min(remaining, _CANCEL_POLL_SLICE_SEC)
+        time.sleep(step)
+        if _is_cancelled(cancel):
+            return True
+        remaining = min(remaining - step, end - time.monotonic())
+    return False
 
 
 def _commit_cancelled(attachment_id: str, key: str) -> HotLoadCommitTimeoutError:
@@ -976,7 +989,7 @@ def _send_bounded(
     ) as response:
         chunks: list[bytes] = []
         for chunk in response.iter_bytes():
-            if chunks and time.monotonic() >= deadline:
+            if time.monotonic() > deadline:
                 raise httpx.ReadTimeout(
                     f"response body exceeded deadline on {method} {path}"
                 )
@@ -1009,7 +1022,7 @@ async def _async_send_bounded(
     ) as response:
         chunks: list[bytes] = []
         async for chunk in response.aiter_bytes():
-            if chunks and time.monotonic() >= deadline:
+            if time.monotonic() > deadline:
                 raise httpx.ReadTimeout(
                     f"response body exceeded deadline on {method} {path}"
                 )
