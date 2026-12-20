@@ -260,6 +260,49 @@ Read and writable attachments differ in these ways:
 - Read attachments of one version share a mount on the node. Each writable
   attachment has a mount of its own.
 
+### Shared cache volumes
+
+When many replicas share one writable cache volume (such as compiled artifacts
+or tuned kernel configs), `SharedVolume` wraps the multi-writer lifecycle on
+top of `HotLoadClient`:
+
+```python
+from pathlib import Path
+from baseten.bdn.hotload import HotLoadClient, SharedVolume
+
+with HotLoadClient() as hotload:
+    volume = SharedVolume.open(
+        hotload,
+        "bdn:cache/kernels:v1",
+        target="kernels",
+        tag="v1",
+        timeout_sec=30.0,
+    )
+    if volume is not None:
+        with volume:
+            load_cached_configs(volume.path)
+            if volume.writable:
+                new_configs = tune_missing_kernels(volume.path)
+
+                def apply(mount: Path) -> bool:
+                    return write_missing_configs(mount, new_configs)
+
+                volume.commit(apply, timeout_sec=60.0)
+```
+
+`SharedVolume.open` falls back to a read-only attach (setting
+`fallback_reason`) when write access is refused or another writer holds
+`CLAIM_HELD`, reuses or re-pins this pod's own attachment of the same source on
+`TARGET_IN_USE` without taking ownership or detaching another source or mode,
+and adopts a matching ready attachment after an attach timeout. By default
+(`fail_open=True`), Hot Load errors log a warning and return `None` so startup
+is not blocked; pass `fail_open=False` to raise instead. On `REF_MOVED` (when
+`expect` is not set), `commit` detaches the stale mount, attaches a fresh
+writable mount of the source, calls `apply_changes` again on the new mount
+path, and commits once more before giving up. `close` performs a best-effort
+detach with a short default timeout, retrying `COMMIT_IN_FLIGHT` within its
+deadline.
+
 ## GPU snapshot hooks
 
 GPU snapshots are turned on with `runtime.gpu_snapshot.enabled: true` in the

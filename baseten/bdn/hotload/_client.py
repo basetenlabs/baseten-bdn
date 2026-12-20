@@ -307,6 +307,43 @@ class HotLoadClient:
                 attach may have completed or been abandoned on the node;
                 check :meth:`list_attachments`.
         """
+        return self._attach(
+            source,
+            target=target,
+            include=include,
+            exclude=exclude,
+            update_policy=update_policy,
+            mode=mode,
+            tag=tag,
+            if_missing=if_missing,
+            claim_key=claim_key,
+            on_abort=on_abort,
+            recovery_ttl_sec=recovery_ttl_sec,
+            durability=durability,
+            write_buffer_bytes=write_buffer_bytes,
+            privileged_xattrs=privileged_xattrs,
+            deadline=_deadline(self._options, None),
+        )
+
+    def _attach(
+        self,
+        source: str,
+        *,
+        target: str,
+        include: Sequence[str] = (),
+        exclude: Sequence[str] = (),
+        update_policy: Literal["pinned", "watch"] | None = None,
+        mode: Literal["read", "writable"] = "read",
+        tag: str | None = None,
+        if_missing: Literal["empty"] | None = None,
+        claim_key: str | None = None,
+        on_abort: Literal["recover", "discard"] | None = None,
+        recovery_ttl_sec: int | None = None,
+        durability: Literal["fsync", "commit"] | None = None,
+        write_buffer_bytes: int | None = None,
+        privileged_xattrs: bool = False,
+        deadline: float,
+    ) -> VolumeAttachment:
         request = _attach_request(
             source,
             target,
@@ -328,9 +365,11 @@ class HotLoadClient:
             _VOLUMES_PATH,
             json=request,
             headers={_IDEMPOTENCY_HEADER: uuid.uuid4().hex},
-            deadline=_deadline(self._options, None),
+            deadline=deadline,
         )
-        return _ready_attachment(_parse(VolumeAttachment, body), update_policy)
+        return _ready_attachment(
+            _parse(VolumeAttachment, body), update_policy, stacklevel=4
+        )
 
     def commit(
         self,
@@ -387,8 +426,26 @@ class HotLoadClient:
             HotLoadAPIError: The daemon refused the commit, e.g.
                 ``NOT_WRITABLE`` or ``INVALID_TAG``.
         """
+        return self._commit(
+            attachment_id,
+            tags=tags,
+            update_head=update_head,
+            expect=expect,
+            deadline=_deadline(self._options, timeout_sec),
+            idempotency_key=idempotency_key,
+        )
+
+    def _commit(
+        self,
+        attachment_id: str,
+        *,
+        tags: Sequence[str] = (),
+        update_head: bool = False,
+        expect: Mapping[str, str | None] | None = None,
+        deadline: float,
+        idempotency_key: str | None = None,
+    ) -> CommittedVersion:
         key = _commit_key(idempotency_key)
-        deadline = _deadline(self._options, timeout_sec)
         try:
             body = self._request(
                 "POST",
@@ -407,7 +464,21 @@ class HotLoadClient:
 
     def list_attachments(self) -> list[VolumeAttachment]:
         """List this pod's attachments, including ``FAILED`` ones."""
-        body = self._request("GET", _VOLUMES_PATH, timeout_sec=_LOOKUP_TIMEOUT_SEC)
+        return self._list_attachments()
+
+    def _list_attachments(
+        self,
+        *,
+        deadline: float | None = None,
+        max_retries: int | None = None,
+    ) -> list[VolumeAttachment]:
+        body = self._request(
+            "GET",
+            _VOLUMES_PATH,
+            timeout_sec=_LOOKUP_TIMEOUT_SEC,
+            max_retries=max_retries,
+            deadline=deadline,
+        )
         return _parse(_AttachmentList, body).volumes
 
     def get_attachment(self, attachment_id: str) -> VolumeAttachment:
@@ -422,7 +493,10 @@ class HotLoadClient:
 
         A writable attachment's uncommitted writes are discarded first.
         """
-        self._request("DELETE", _volume_path(attachment_id))
+        self._detach(attachment_id)
+
+    def _detach(self, attachment_id: str, *, deadline: float | None = None) -> None:
+        self._request("DELETE", _volume_path(attachment_id), deadline=deadline)
 
     def healthy(self) -> bool:
         """Whether the pod's Hot Load daemon answers on its socket right now.
@@ -461,6 +535,7 @@ class HotLoadClient:
                     _volume_path(attachment_id),
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
                     deadline=deadline,
+                    check_deadline=False,
                 )
                 write = _polled_write(_parse(VolumeAttachment, body), key)
             except HotLoadError as error:
@@ -482,11 +557,16 @@ class HotLoadClient:
         max_retries: int | None = None,
         idempotent: bool = False,
         deadline: float | None = None,
+        check_deadline: bool = True,
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
         attempt = 0
         in_flight: HotLoadAPIError | None = None
         while True:
+            if check_deadline and deadline is not None and time.monotonic() >= deadline:
+                raise HotLoadTimeoutError(
+                    f"Hot Load {method} through {self._options.socket_path} ran out of time."
+                )
             attempt += 1
             pause = self._options.retry_interval_sec
             timeout = _attempt_timeout(self._options, timeout_sec, deadline)
@@ -687,6 +767,7 @@ class AsyncHotLoadClient:
                     _volume_path(attachment_id),
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
                     deadline=deadline,
+                    check_deadline=False,
                 )
                 write = _polled_write(_parse(VolumeAttachment, body), key)
             except HotLoadError as error:
@@ -708,11 +789,16 @@ class AsyncHotLoadClient:
         max_retries: int | None = None,
         idempotent: bool = False,
         deadline: float | None = None,
+        check_deadline: bool = True,
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
         attempt = 0
         in_flight: HotLoadAPIError | None = None
         while True:
+            if check_deadline and deadline is not None and time.monotonic() >= deadline:
+                raise HotLoadTimeoutError(
+                    f"Hot Load {method} through {self._options.socket_path} ran out of time."
+                )
             attempt += 1
             pause = self._options.retry_interval_sec
             timeout = _attempt_timeout(self._options, timeout_sec, deadline)
@@ -768,7 +854,9 @@ def _unix_socket_async_client(
 
 
 def _request_timeout(read_timeout_sec: float) -> httpx.Timeout:
-    return httpx.Timeout(read_timeout_sec, connect=_CONNECT_TIMEOUT_SEC)
+    return httpx.Timeout(
+        read_timeout_sec, connect=min(_CONNECT_TIMEOUT_SEC, read_timeout_sec)
+    )
 
 
 def _default_headers() -> dict[str, str]:
@@ -1102,7 +1190,10 @@ def _parse(model: type[_ModelT], body: bytes) -> _ModelT:
 
 
 def _ready_attachment(
-    attachment: VolumeAttachment, update_policy: Literal["pinned", "watch"] | None
+    attachment: VolumeAttachment,
+    update_policy: Literal["pinned", "watch"] | None,
+    *,
+    stacklevel: int = 3,
 ) -> VolumeAttachment:
     if attachment.state is not AttachmentState.READY:
         raise HotLoadAttachError(attachment)
@@ -1117,6 +1208,6 @@ def _ready_attachment(
             f"but watching was not confirmed: the daemon {reported}. "
             "The attachment remains available.",
             UserWarning,
-            stacklevel=3,
+            stacklevel=stacklevel,
         )
     return attachment

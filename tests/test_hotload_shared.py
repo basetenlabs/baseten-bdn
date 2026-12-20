@@ -1,0 +1,903 @@
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from baseten.bdn.hotload import (
+    AttachmentMode,
+    CommittedVersion,
+    HotLoadAPIError,
+    HotLoadAttachError,
+    HotLoadClient,
+    HotLoadCommitError,
+    HotLoadError,
+    HotLoadTimeoutError,
+    SharedVolume,
+)
+from tests.conftest import FakeTransport, Reply
+
+SOURCE = "bdn:cache/kernels:v1"
+OTHER_SOURCE = "bdn:cache/other:v1"
+PINNED_V1 = "bdn:cache/kernels@b3:" + "1" * 64
+PINNED_V2 = "bdn:cache/kernels@b3:" + "2" * 64
+COMMITTED_DIGEST = "b3:" + "a" * 64
+COMMITTED_DIGEST_2 = "b3:" + "b" * 64
+
+READ_ID = "vol_01K4W8ZJ7P3Q9RXH2B6D5F8GTM"
+WRITABLE_ID = "vol_01K4WBCQ2M7N8P9R0S1T2V3W4X"
+FRESH_ID = "vol_01K4WBCQ2M7N8P9R0S1T2V3W4Y"
+
+READ_ATTACHMENT: dict[str, Any] = {
+    "id": READ_ID,
+    "revision": 2,
+    "source": SOURCE,
+    "target": "kernels",
+    "path": "/bdn/mounts/kernels",
+    "pinned_source": PINNED_V1,
+    "state": "READY",
+}
+REPINNED_READ_ATTACHMENT: dict[str, Any] = {
+    **READ_ATTACHMENT,
+    "revision": 3,
+    "pinned_source": PINNED_V2,
+}
+WRITABLE_ATTACHMENT: dict[str, Any] = {
+    "id": WRITABLE_ID,
+    "revision": 2,
+    "source": SOURCE,
+    "target": "kernels",
+    "path": "/bdn/mounts/kernels",
+    "state": "READY",
+    "mode": "writable",
+}
+FRESH_WRITABLE_ATTACHMENT: dict[str, Any] = {
+    "id": FRESH_ID,
+    "revision": 4,
+    "source": SOURCE,
+    "target": "kernels",
+    "path": "/bdn/mounts/kernels-fresh",
+    "pinned_source": PINNED_V2,
+    "state": "READY",
+    "mode": "writable",
+}
+OTHER_SOURCE_ATTACHMENT: dict[str, Any] = {
+    "id": "vol_01K4W8ZJ7P3Q9RXH2B6D5OTHER",
+    "revision": 1,
+    "source": OTHER_SOURCE,
+    "target": "kernels",
+    "path": "/bdn/mounts/kernels",
+    "pinned_source": "bdn:cache/other@b3:" + "9" * 64,
+    "state": "READY",
+}
+FILTERED_READ_ATTACHMENT: dict[str, Any] = {
+    **READ_ATTACHMENT,
+    "include": ["*.json"],
+}
+
+FORBIDDEN = Reply(
+    403,
+    {
+        "code": "PERMISSION_DENIED",
+        "message": "pod lacks write grant on namespace cache",
+        "retryable": False,
+    },
+)
+READ_FORBIDDEN = Reply(
+    403,
+    {
+        "code": "FORBIDDEN",
+        "message": "pod lacks read grant on namespace cache",
+        "retryable": False,
+    },
+)
+CLAIM_HELD = Reply(
+    409,
+    {
+        "code": "CLAIM_HELD",
+        "message": 'upload claim "v1" is held by another writer',
+        "retryable": True,
+        "retry_after_sec": 30,
+    },
+)
+TARGET_IN_USE = Reply(
+    409,
+    {
+        "code": "TARGET_IN_USE",
+        "message": 'Hot Load target "kernels" is already in use',
+        "retryable": False,
+    },
+)
+COMMIT_IN_FLIGHT = Reply(
+    409,
+    {
+        "code": "COMMIT_IN_FLIGHT",
+        "message": "attachment has a commit in flight",
+        "retryable": False,
+        "retry_after_sec": 1,
+    },
+)
+NOT_FOUND = Reply(
+    404,
+    {
+        "code": "NOT_FOUND",
+        "message": "attachment not found",
+        "retryable": False,
+    },
+)
+
+
+def write_block(state: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "state": state,
+        "files_open_for_write": 0,
+        "bytes_written": "4096",
+        "bytes_dirty": "0",
+        "bytes_staged": "0",
+        "bytes_uploaded": "4096",
+        "upload_rate_bytes_per_sec": "0",
+        **fields,
+    }
+
+
+COMMITTED_V1 = write_block(
+    "committed",
+    committed={"digest": COMMITTED_DIGEST, "sequence": "1", "tags": ["v1"]},
+)
+COMMITTED_V2 = write_block(
+    "committed",
+    committed={"digest": COMMITTED_DIGEST_2, "sequence": "2", "tags": ["v1"]},
+)
+VERSION_V1 = CommittedVersion(digest=COMMITTED_DIGEST, sequence=1, tags=("v1",))
+VERSION_V2 = CommittedVersion(digest=COMMITTED_DIGEST_2, sequence=2, tags=("v1",))
+
+REF_MOVED_STRUCTURED = write_block(
+    "failed",
+    error={
+        "code": "REF_MOVED",
+        "message": 'tag "v1" moved since the mount seeded',
+        "retryable": False,
+    },
+)
+REF_MOVED_TEXT = write_block(
+    "failed",
+    error='REF_MOVED: tag "v1" moved since the mount seeded',
+)
+
+
+def sync_client(fake: FakeTransport, **kwargs: Any) -> HotLoadClient:
+    kwargs.setdefault("retry_interval_sec", 0)
+    return HotLoadClient(http_client_override=fake.sync_client(), **kwargs)
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """A monotonic clock advanced only by sleeps or test handlers."""
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", sleep)
+    return now
+
+
+def test_open_writable_ok_and_close_detaches() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(204)])
+    client = sync_client(fake)
+
+    volume = SharedVolume.open(
+        client,
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        timeout_sec=30.0,
+        durability="commit",
+    )
+
+    assert volume is not None
+    assert volume.path == Path("/bdn/mounts/kernels")
+    assert volume.writable is True
+    assert volume.fallback_reason is None
+    assert volume.attachment.id == WRITABLE_ID
+
+    volume.close()
+    volume.close()  # idempotent once detached
+
+    attach_req, detach_req = fake.requests
+    assert attach_req.method == "POST"
+    assert attach_req.body == {
+        "mode": "writable",
+        "source": SOURCE,
+        "target": "kernels",
+        "tag": "v1",
+        "if_missing": "empty",
+        "durability": "commit",
+    }
+    assert detach_req.method == "DELETE"
+    assert detach_req.path == f"/v1/hotload/volumes/{WRITABLE_ID}"
+
+
+def test_open_403_falls_back_to_read_only(caplog: pytest.LogCaptureFixture) -> None:
+    fake = FakeTransport([FORBIDDEN, Reply(202, READ_ATTACHMENT), Reply(204)])
+
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"):
+        volume = SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1", timeout_sec=30.0
+        )
+
+    assert volume is not None
+    assert volume.path == Path("/bdn/mounts/kernels")
+    assert volume.writable is False
+    assert volume.fallback_reason is not None
+    assert "PERMISSION_DENIED" in volume.fallback_reason
+    assert "falling back to read-only" in caplog.text
+
+    volume.close()
+    rw_req, ro_req, detach_req = fake.requests
+    assert rw_req.body["mode"] == "writable"
+    assert ro_req.body == {"source": SOURCE, "target": "kernels"}
+    assert detach_req.method == "DELETE"
+    assert detach_req.path == f"/v1/hotload/volumes/{READ_ID}"
+
+
+def test_open_claim_held_falls_back_to_read_only(clock: list[float]) -> None:
+    fake = FakeTransport([CLAIM_HELD, Reply(202, READ_ATTACHMENT)])
+
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", timeout_sec=10.0
+    )
+
+    assert volume is not None
+    assert volume.writable is False
+    assert volume.fallback_reason is not None
+    assert "CLAIM_HELD" in volume.fallback_reason
+    assert clock[0] == 0.0
+    assert [req.method for req in fake.requests] == ["POST", "POST"]
+    assert fake.requests[0].body["mode"] == "writable"
+    assert "mode" not in fake.requests[1].body
+
+
+@pytest.mark.parametrize("fail_open", [True, False], ids=["fail-open", "raise"])
+def test_open_both_refused_returns_none_with_reason_or_raises(
+    fail_open: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeTransport([FORBIDDEN, READ_FORBIDDEN])
+    client = sync_client(fake)
+
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"):
+        if fail_open:
+            volume = SharedVolume.open(
+                client, SOURCE, target="kernels", tag="v1", fail_open=True
+            )
+            assert volume is None
+            assert "FORBIDDEN" in caplog.text
+            assert "PERMISSION_DENIED" in caplog.text
+        else:
+            with pytest.raises(HotLoadAPIError) as raised:
+                SharedVolume.open(
+                    client, SOURCE, target="kernels", tag="v1", fail_open=False
+                )
+            assert raised.value.code == "FORBIDDEN"
+            assert isinstance(raised.value.__cause__, HotLoadAPIError)
+            assert raised.value.__cause__.code == "PERMISSION_DENIED"
+
+    assert [req.method for req in fake.requests] == ["POST", "POST"]
+
+
+def test_open_target_in_use_by_own_read_only_attachment_reuses_and_preserves_policy() -> (
+    None
+):
+    watched = {**READ_ATTACHMENT, "update_policy": "watch"}
+    repinned_watched = {**REPINNED_READ_ATTACHMENT, "update_policy": "watch"}
+    fake = FakeTransport(
+        [
+            TARGET_IN_USE,
+            Reply(200, {"volumes": [watched]}),
+            Reply(202, repinned_watched),
+        ]
+    )
+
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    with volume:
+        assert volume.writable is False
+        assert volume.path == Path("/bdn/mounts/kernels")
+        assert volume.attachment.pinned_source == PINNED_V2
+        assert volume.attachment.update_policy == "watch"
+        assert volume.fallback_reason is not None
+        assert "read-only" in volume.fallback_reason
+
+    assert [req.method for req in fake.requests] == ["POST", "GET", "POST"]
+    assert fake.requests[0].body["mode"] == "writable"
+    assert fake.requests[2].body == {
+        "source": SOURCE,
+        "target": "kernels",
+        "update_policy": "watch",
+    }
+
+
+def test_open_repin_target_in_use_is_not_swallowed() -> None:
+    fake = FakeTransport(
+        [
+            TARGET_IN_USE,
+            Reply(200, {"volumes": [READ_ATTACHMENT]}),
+            TARGET_IN_USE,
+        ]
+    )
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+        )
+
+    assert raised.value.code == "TARGET_IN_USE"
+    assert [req.method for req in fake.requests] == ["POST", "GET", "POST"]
+
+
+def test_open_target_in_use_by_own_writable_attachment_reuses_without_taking_ownership() -> (
+    None
+):
+    fake = FakeTransport(
+        [TARGET_IN_USE, Reply(200, {"volumes": [WRITABLE_ATTACHMENT]})]
+    )
+
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    with volume:
+        assert volume.writable is True
+        assert volume.fallback_reason is None
+        assert volume.attachment.id == WRITABLE_ID
+
+    # Reused pre-existing attachments are not detached on close.
+    assert [req.method for req in fake.requests] == ["POST", "GET"]
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [OTHER_SOURCE_ATTACHMENT, FILTERED_READ_ATTACHMENT],
+    ids=["other-source", "filtered-read"],
+)
+@pytest.mark.parametrize("fail_open", [True, False], ids=["fail-open", "raise"])
+def test_open_target_in_use_by_other_source_or_filtered_leaves_it_untouched(
+    existing: dict[str, Any], fail_open: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeTransport([TARGET_IN_USE, Reply(200, {"volumes": [existing]})])
+    client = sync_client(fake)
+
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"):
+        if fail_open:
+            volume = SharedVolume.open(
+                client, SOURCE, target="kernels", tag="v1", fail_open=True
+            )
+            assert volume is None
+            assert "TARGET_IN_USE" in caplog.text
+        else:
+            with pytest.raises(HotLoadAPIError) as raised:
+                SharedVolume.open(
+                    client, SOURCE, target="kernels", tag="v1", fail_open=False
+                )
+            assert raised.value.code == "TARGET_IN_USE"
+
+    assert [req.method for req in fake.requests] == ["POST", "GET"]
+
+
+def test_open_repin_explicit_refusal_is_not_masked_by_existing_attachment() -> None:
+    fake = FakeTransport(
+        [
+            TARGET_IN_USE,
+            Reply(200, {"volumes": [READ_ATTACHMENT]}),
+            READ_FORBIDDEN,
+        ]
+    )
+
+    with pytest.raises(HotLoadAPIError) as raised:
+        SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+        )
+
+    assert raised.value.code == "FORBIDDEN"
+    assert [req.method for req in fake.requests] == ["POST", "GET", "POST"]
+
+
+def test_open_adopts_matching_ready_attachment_after_real_deadline_timeout(
+    clock: list[float],
+) -> None:
+    seen_timeouts: list[tuple[str, float, float]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeout = request.extensions["timeout"]
+        seen_timeouts.append((request.method, timeout["read"], timeout["connect"]))
+        if request.method == "POST":
+            # Simulate a real read timeout consuming the full open deadline.
+            clock[0] += timeout["read"]
+            raise httpx.ReadTimeout("lost attach response")
+        return httpx.Response(200, json={"volumes": [WRITABLE_ATTACHMENT]})
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, request_timeout_sec=600)
+
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", timeout_sec=10.0, fail_open=False
+    )
+
+    assert volume is not None
+    assert volume.writable is True
+    assert volume.attachment.id == WRITABLE_ID
+    assert clock[0] == 10.0
+    assert seen_timeouts == [
+        ("POST", 10.0, 5.0),
+        ("GET", 2.0, 2.0),
+    ]
+
+
+def test_open_timeout_does_not_adopt_non_matching_or_failed_attachment() -> None:
+    failed = {**WRITABLE_ATTACHMENT, "state": "FAILED"}
+    fake = FakeTransport(
+        [
+            Reply(error=httpx.ReadTimeout("lost response")),
+            Reply(200, {"volumes": [failed]}),
+        ]
+    )
+
+    with pytest.raises(HotLoadTimeoutError):
+        SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+        )
+
+
+def test_open_failed_attach_cleans_up_leaked_attachment() -> None:
+    failed = {**WRITABLE_ATTACHMENT, "state": "FAILED"}
+    fake = FakeTransport([Reply(202, failed), Reply(204)])
+
+    with pytest.raises(HotLoadAttachError) as raised:
+        SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+        )
+
+    assert raised.value.attachment.id == WRITABLE_ID
+    assert [(req.method, req.path) for req in fake.requests] == [
+        ("POST", "/v1/hotload/volumes"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+    ]
+
+
+def test_commit_ok_applies_changes_and_publishes_default_tag() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(202, COMMITTED_V1)])
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    seen: list[Path] = []
+
+    def apply_changes(mount: Path) -> bool:
+        seen.append(mount)
+        return True
+
+    version = volume.commit(apply_changes)
+
+    assert version == VERSION_V1
+    assert seen == [Path("/bdn/mounts/kernels")]
+    assert fake.requests[1].path == f"/v1/hotload/volumes/{WRITABLE_ID}:commit"
+    assert fake.requests[1].body == {"tags": ["v1"], "update_head": False}
+
+
+def test_commit_nothing_changed_skips_commit_request() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT)])
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    assert volume.commit(lambda _: False) is None
+    assert len(fake.requests) == 1
+
+
+def test_commit_on_read_only_volume_returns_none_without_calling_callback() -> None:
+    fake = FakeTransport([FORBIDDEN, Reply(202, READ_ATTACHMENT)])
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    called = False
+
+    def apply_changes(_: Path) -> bool:
+        nonlocal called
+        called = True
+        return True
+
+    assert volume.commit(apply_changes) is None
+    assert called is False
+    assert len(fake.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "ref_moved_reply",
+    [REF_MOVED_STRUCTURED, REF_MOVED_TEXT],
+    ids=["structured-code", "legacy-text"],
+)
+def test_commit_ref_moved_reattaches_reapplies_and_commits(
+    ref_moved_reply: dict[str, Any],
+) -> None:
+    fake = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            Reply(202, ref_moved_reply),
+            Reply(204),
+            Reply(202, FRESH_WRITABLE_ATTACHMENT),
+            Reply(202, COMMITTED_V2),
+            Reply(204),
+        ]
+    )
+    seen_paths: list[Path] = []
+
+    def apply_changes(mount: Path) -> bool:
+        seen_paths.append(mount)
+        return True
+
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    with volume:
+        version = volume.commit(apply_changes, timeout_sec=60.0)
+        assert version == VERSION_V2
+        assert volume.attachment.id == FRESH_ID
+        assert volume.path == Path("/bdn/mounts/kernels-fresh")
+
+    assert seen_paths == [
+        Path("/bdn/mounts/kernels"),
+        Path("/bdn/mounts/kernels-fresh"),
+    ]
+    assert [(req.method, req.path) for req in fake.requests] == [
+        ("POST", "/v1/hotload/volumes"),
+        ("POST", f"/v1/hotload/volumes/{WRITABLE_ID}:commit"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+        ("POST", "/v1/hotload/volumes"),
+        ("POST", f"/v1/hotload/volumes/{FRESH_ID}:commit"),
+        ("DELETE", f"/v1/hotload/volumes/{FRESH_ID}"),
+    ]
+
+
+def test_commit_ref_moved_skips_retry_when_expect_is_given() -> None:
+    fake = FakeTransport(
+        [Reply(202, WRITABLE_ATTACHMENT), Reply(202, REF_MOVED_STRUCTURED)]
+    )
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    with pytest.raises(HotLoadCommitError) as raised:
+        volume.commit(lambda _: True, expect={"v1": COMMITTED_DIGEST})
+
+    assert raised.value.code == "REF_MOVED"
+    assert [req.method for req in fake.requests] == ["POST", "POST"]
+
+
+@pytest.mark.parametrize("fail_open", [True, False], ids=["fail-open", "raise"])
+def test_commit_ref_moved_twice_gives_up_cleanly(
+    fail_open: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            Reply(202, REF_MOVED_STRUCTURED),
+            Reply(204),
+            Reply(202, FRESH_WRITABLE_ATTACHMENT),
+            Reply(202, REF_MOVED_STRUCTURED),
+        ]
+    )
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=fail_open
+    )
+    assert volume is not None
+    calls: list[Path] = []
+
+    def apply_changes(mount: Path) -> bool:
+        calls.append(mount)
+        return True
+
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"):
+        if fail_open:
+            assert volume.commit(apply_changes) is None
+            assert "REF_MOVED" in caplog.text
+        else:
+            with pytest.raises(HotLoadCommitError) as raised:
+                volume.commit(apply_changes)
+            assert raised.value.code == "REF_MOVED"
+
+    assert len(calls) == 2
+    assert [(req.method, req.path) for req in fake.requests] == [
+        ("POST", "/v1/hotload/volumes"),
+        ("POST", f"/v1/hotload/volumes/{WRITABLE_ID}:commit"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+        ("POST", "/v1/hotload/volumes"),
+        ("POST", f"/v1/hotload/volumes/{FRESH_ID}:commit"),
+    ]
+
+
+def test_commit_ref_moved_skips_second_commit_when_reapply_has_no_changes() -> None:
+    fake = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            Reply(202, REF_MOVED_STRUCTURED),
+            Reply(204),
+            Reply(202, FRESH_WRITABLE_ATTACHMENT),
+        ]
+    )
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    outcomes = iter([True, False])
+
+    assert volume.commit(lambda _: next(outcomes)) is None
+    assert [req.method for req in fake.requests] == ["POST", "POST", "DELETE", "POST"]
+
+
+def test_commit_ref_moved_detaches_fresh_mount_if_closed_concurrently() -> None:
+    seen: list[tuple[str, str]] = []
+    volume_holder: list[SharedVolume] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/v1/hotload/volumes":
+            if len(seen) == 1:
+                return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+            # Simulate close() racing in while fresh attach is in flight.
+            volume_holder[0].close()
+            return httpx.Response(202, json=FRESH_WRITABLE_ATTACHMENT)
+        if request.url.path.endswith(":commit"):
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        return httpx.Response(204)
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client)
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    volume_holder.append(volume)
+
+    with pytest.raises(HotLoadError, match="closed"):
+        volume.commit(lambda _: True)
+
+    assert seen == [
+        ("POST", "/v1/hotload/volumes"),
+        ("POST", f"/v1/hotload/volumes/{WRITABLE_ID}:commit"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+        ("POST", "/v1/hotload/volumes"),
+        ("DELETE", f"/v1/hotload/volumes/{FRESH_ID}"),
+    ]
+
+
+def test_open_respects_one_overall_deadline_and_clamps_connect_timeout(
+    clock: list[float],
+) -> None:
+    seen: list[tuple[float, float]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeout = request.extensions["timeout"]
+        seen.append((timeout["read"], timeout["connect"]))
+        if len(seen) == 1:
+            clock[0] += 8.0
+            return httpx.Response(403, json=FORBIDDEN.body)
+        return httpx.Response(202, json=READ_ATTACHMENT)
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, request_timeout_sec=600)
+
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", timeout_sec=10.0, fail_open=False
+    )
+
+    assert volume is not None
+    assert volume.writable is False
+    assert seen == [(10.0, 5.0), (2.0, 2.0)]
+
+
+def test_open_does_not_start_fallback_or_adopt_after_deadline_expires(
+    clock: list[float],
+) -> None:
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        clock[0] += 10.0
+        return httpx.Response(403, json=FORBIDDEN.body)
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, request_timeout_sec=600)
+
+    assert (
+        SharedVolume.open(
+            client, SOURCE, target="kernels", tag="v1", timeout_sec=10.0, fail_open=True
+        )
+        is None
+    )
+    assert requests == 1
+
+
+def test_commit_does_not_reattach_past_deadline(clock: list[float]) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        if request.url.path.endswith(":commit"):
+            clock[0] += 10.0
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+    )
+    client = HotLoadClient(http_client_override=http_client, request_timeout_sec=600)
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", timeout_sec=30.0, fail_open=False
+    )
+    assert volume is not None
+
+    with pytest.raises(HotLoadTimeoutError):
+        volume.commit(lambda _: True, timeout_sec=10.0)
+
+    assert seen == [
+        "POST /v1/hotload/volumes",
+        f"POST /v1/hotload/volumes/{WRITABLE_ID}:commit",
+    ]
+
+
+def test_close_retries_detach_on_commit_in_flight_within_deadline(
+    clock: list[float],
+) -> None:
+    fake = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            COMMIT_IN_FLIGHT,
+            COMMIT_IN_FLIGHT,
+            Reply(204),
+        ]
+    )
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    volume.close(timeout_sec=5.0)
+
+    assert clock[0] == 2.0
+    assert [req.method for req in fake.requests] == [
+        "POST",
+        "DELETE",
+        "DELETE",
+        "DELETE",
+    ]
+
+
+def test_close_uses_short_default_timeout_and_allows_retry_after_failure(
+    clock: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeTransport(
+        [Reply(202, WRITABLE_ATTACHMENT)] + [COMMIT_IN_FLIGHT] * 11 + [Reply(204)]
+    )
+    client = sync_client(fake, request_timeout_sec=600.0)
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    # Default close timeout is bounded to 10s, not client's 600s.
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"):
+        volume.close()
+    assert clock[0] == 9.0
+    assert "COMMIT_IN_FLIGHT" in caplog.text
+
+    # Calling close() again retries because the attachment was not yet detached.
+    volume.close(timeout_sec=5.0)
+    assert clock[0] == 10.0
+    deletes_after_retry = sum(1 for r in fake.requests if r.method == "DELETE")
+    assert deletes_after_retry == 12
+
+    # Once detached, another close() is a no-op.
+    volume.close()
+    assert sum(1 for r in fake.requests if r.method == "DELETE") == 12
+
+
+def test_close_floors_zero_retry_after_to_avoid_busy_spin(clock: list[float]) -> None:
+    zero_wait = Reply(409, {**COMMIT_IN_FLIGHT.body, "retry_after_sec": 0})
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), zero_wait])
+    volume = SharedVolume.open(
+        sync_client(fake, retry_interval_sec=0),
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=False,
+    )
+    assert volume is not None
+
+    volume.close(timeout_sec=0.35)
+
+    assert clock[0] == pytest.approx(0.3)
+    assert [req.method for req in fake.requests] == [
+        "POST",
+        "DELETE",
+        "DELETE",
+        "DELETE",
+        "DELETE",
+    ]
+
+
+def test_close_treats_not_found_as_detached(caplog: pytest.LogCaptureFixture) -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), NOT_FOUND])
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"):
+        volume.close()
+
+    assert caplog.records == []
+
+
+def test_open_read_only_directly_and_reusing_without_taking_ownership() -> None:
+    direct = FakeTransport([Reply(202, READ_ATTACHMENT), Reply(204)])
+    vol = SharedVolume.open(
+        sync_client(direct), SOURCE, target="kernels", writable=False, fail_open=False
+    )
+    assert vol is not None
+    with vol:
+        assert vol.writable is False
+        assert vol.fallback_reason is None
+    assert [req.method for req in direct.requests] == ["POST", "DELETE"]
+    assert direct.requests[0].body == {"source": SOURCE, "target": "kernels"}
+
+    for existing in (READ_ATTACHMENT, WRITABLE_ATTACHMENT):
+        reused = FakeTransport([TARGET_IN_USE, Reply(200, {"volumes": [existing]})])
+        vol2 = SharedVolume.open(
+            sync_client(reused),
+            SOURCE,
+            target="kernels",
+            writable=False,
+            fail_open=False,
+        )
+        assert vol2 is not None
+        with vol2:
+            assert vol2.writable is False
+            assert vol2.attachment.id == existing["id"]
+        assert [req.method for req in reused.requests] == ["POST", "GET"]
+
+
+def test_open_and_commit_validate_arguments() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT)])
+    client = sync_client(fake)
+
+    with pytest.raises(ValueError, match="timeout_sec"):
+        SharedVolume.open(client, SOURCE, target="kernels", tag="v1", timeout_sec=0)
+
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    with pytest.raises(TypeError, match="tags"):
+        volume.commit(lambda _: True, tags="v1")
+    with pytest.raises(ValueError, match="timeout_sec"):
+        volume.commit(lambda _: True, timeout_sec=-1)
+    assert volume.attachment.mode is AttachmentMode.WRITABLE
