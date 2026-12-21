@@ -81,6 +81,7 @@ class SharedVolume:
         self._detached = self._closed = False
         self._lock = threading.Lock()
         self._commit_lock = threading.Lock()
+        self._commit_owner: int | None = None
 
     @property
     def path(self) -> Path:
@@ -265,38 +266,47 @@ class SharedVolume:
                     if not self._writable:
                         logger.info("skipping commit on read-only %s", self._target)
                         return None
+                    self._commit_owner = threading.get_ident()
                     att_id, mount_path = (
                         self._attachment.id,
                         Path(self._attachment.path),
                     )
-                if _is_cancelled(cancel):
-                    raise HotLoadTimeoutError(
-                        f"commit of {self._target!r} was cancelled"
-                    )
-                if not apply_changes(mount_path):
-                    return None
                 try:
-                    return self._client._commit(
-                        att_id,
-                        tags=commit_tags,
-                        update_head=update_head,
-                        expect=expect,
-                        deadline=deadline,
-                        poll_interval_sec=poll_interval_sec,
-                        cancel=cancel,
-                    )
-                except HotLoadCommitError as err:
-                    if not _is_ref_moved(err) or expect:
-                        raise
-                    return self._retry_after_ref_moved(
-                        att_id,
-                        apply_changes,
-                        commit_tags,
-                        update_head,
-                        deadline,
-                        poll_interval_sec=poll_interval_sec,
-                        cancel=cancel,
-                    )
+                    if _is_cancelled(cancel):
+                        raise HotLoadTimeoutError(
+                            f"commit of {self._target!r} was cancelled"
+                        )
+                    if not apply_changes(mount_path):
+                        return None
+                    with self._lock:
+                        if self._closed:
+                            raise HotLoadError(
+                                f"shared volume {self._target!r} is closed"
+                            )
+                    try:
+                        return self._client._commit(
+                            att_id,
+                            tags=commit_tags,
+                            update_head=update_head,
+                            expect=expect,
+                            deadline=deadline,
+                            poll_interval_sec=poll_interval_sec,
+                            cancel=cancel,
+                        )
+                    except HotLoadCommitError as err:
+                        if not _is_ref_moved(err) or expect:
+                            raise
+                        return self._retry_after_ref_moved(
+                            att_id,
+                            apply_changes,
+                            commit_tags,
+                            update_head,
+                            deadline,
+                            poll_interval_sec=poll_interval_sec,
+                            cancel=cancel,
+                        )
+                finally:
+                    self._cleanup_if_closed(deadline, poll_interval_sec)
         except HotLoadError as err:
             if not open_fail:
                 raise
@@ -330,6 +340,14 @@ class SharedVolume:
             else timeout_sec
         )
         deadline = _deadline(self._client.options, bound)
+        with self._lock:
+            if (
+                self._commit_owner == threading.get_ident()
+                or not self._owns_attachment
+                or (self._detached and self._commit_owner is None)
+            ):
+                self._closed = True
+                return
         try:
             with (
                 _acquire_by(
@@ -366,6 +384,29 @@ class SharedVolume:
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+    def _cleanup_if_closed(
+        self, deadline: float, poll_interval_sec: float | None
+    ) -> None:
+        try:
+            with self._lock:
+                if not (self._closed and not self._detached and self._owns_attachment):
+                    return
+                detach_id = self._attachment.id
+            if _best_effort_detach(
+                self._client,
+                detach_id,
+                self._target,
+                min(deadline, time.monotonic() + _CLEANUP_TIMEOUT_SEC),
+                poll_interval_sec=poll_interval_sec,
+                on_error=self._on_error,
+            ):
+                with self._lock:
+                    if self._attachment.id == detach_id:
+                        self._detached = True
+        finally:
+            with self._lock:
+                self._commit_owner = None
 
     def _retry_after_ref_moved(
         self,
@@ -414,21 +455,14 @@ class SharedVolume:
             if not raced:
                 self._writable = True
         if raced:
-            if _best_effort_detach(
-                self._client,
-                fresh.id,
-                self._target,
-                min(deadline, time.monotonic() + _CLEANUP_TIMEOUT_SEC),
-                poll_interval_sec=poll_interval_sec,
-            ):
-                with self._lock:
-                    if self._attachment.id == fresh.id:
-                        self._detached = True
             raise closed_err
         if _is_cancelled(cancel):
             raise HotLoadTimeoutError(f"commit of {self._target!r} was cancelled")
         if not apply_changes(Path(fresh.path)):
             return None
+        with self._lock:
+            if self._closed:
+                raise closed_err
         return self._client._commit(
             fresh.id,
             tags=commit_tags,

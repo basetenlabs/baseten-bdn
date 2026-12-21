@@ -1417,3 +1417,143 @@ def test_shared_volume_rejects_nan_timeouts_and_poll_intervals() -> None:
         volume.close(timeout_sec=nan)
     with pytest.raises(ValueError, match="poll_interval_sec"):
         volume.close(poll_interval_sec=nan)
+
+
+@pytest.mark.parametrize("changed", [True, False], ids=["changed", "unchanged"])
+def test_close_from_apply_changes_returns_immediately_and_commit_detaches(
+    changed: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(204)])
+    errors: list[HotLoadError] = []
+    volume = SharedVolume.open(
+        sync_client(fake),
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=False,
+        on_error=errors.append,
+    )
+    assert volume is not None
+
+    def apply_changes(_: Path) -> bool:
+        volume.close(timeout_sec=0.5)
+        return changed
+
+    start = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"):
+        if changed:
+            with pytest.raises(HotLoadError, match="closed"):
+                volume.commit(apply_changes, timeout_sec=0.3)
+        else:
+            assert volume.commit(apply_changes, timeout_sec=0.3) is None
+
+    assert time.monotonic() - start < 0.25
+    assert errors == []
+    assert caplog.records == []
+    assert [(req.method, req.path) for req in fake.requests] == [
+        ("POST", "/v1/hotload/volumes"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+    ]
+
+    volume.close()
+    assert len(fake.requests) == 2
+
+
+def test_close_from_ref_moved_reapply_stops_and_detaches_fresh(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            Reply(202, REF_MOVED_STRUCTURED),
+            Reply(204),
+            Reply(202, FRESH_WRITABLE_ATTACHMENT),
+            Reply(204),
+        ]
+    )
+    errors: list[HotLoadError] = []
+    volume = SharedVolume.open(
+        sync_client(fake),
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=False,
+        on_error=errors.append,
+    )
+    assert volume is not None
+    calls = 0
+
+    def apply_changes(_: Path) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            volume.close(timeout_sec=0.5)
+        return True
+
+    start = time.monotonic()
+    with (
+        caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"),
+        pytest.raises(HotLoadError, match="closed"),
+    ):
+        volume.commit(apply_changes, timeout_sec=0.3)
+
+    assert time.monotonic() - start < 0.25
+    assert errors == []
+    assert caplog.records == []
+    assert [(req.method, req.path) for req in fake.requests] == [
+        ("POST", "/v1/hotload/volumes"),
+        ("POST", f"/v1/hotload/volumes/{WRITABLE_ID}:commit"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+        ("POST", "/v1/hotload/volumes"),
+        ("DELETE", f"/v1/hotload/volumes/{FRESH_ID}"),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["detached", "unowned"])
+def test_close_on_detached_or_unowned_skips_commit_lock_and_cancel(
+    kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    errors: list[HotLoadError] = []
+    if kind == "detached":
+        fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(204)])
+        volume = SharedVolume.open(
+            sync_client(fake),
+            SOURCE,
+            target="kernels",
+            tag="v1",
+            fail_open=False,
+            on_error=errors.append,
+        )
+        assert volume is not None
+        volume.close()
+    else:
+        fake = FakeTransport(
+            [TARGET_IN_USE, Reply(200, {"volumes": [READ_ATTACHMENT]})]
+        )
+        volume = SharedVolume.open(
+            sync_client(fake),
+            SOURCE,
+            target="kernels",
+            writable=False,
+            fail_open=False,
+            on_error=errors.append,
+        )
+        assert volume is not None
+
+    before = len(fake.requests)
+    cancelled = threading.Event()
+    cancelled.set()
+
+    with (
+        volume._commit_lock,
+        caplog.at_level(logging.WARNING, logger="baseten.bdn.hotload"),
+    ):
+        start = time.monotonic()
+        volume.close(timeout_sec=0.5, cancel=cancelled)
+        volume.close(timeout_sec=0.5)
+        elapsed = time.monotonic() - start
+
+    assert elapsed < 0.25
+    assert errors == []
+    assert caplog.records == []
+    assert len(fake.requests) == before
