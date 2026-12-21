@@ -977,6 +977,29 @@ def test_open_claim_held_falls_back_immediately_without_retrying(
     assert "mode" not in fake.requests[1].body
 
 
+def test_open_and_commit_raise_by_default() -> None:
+    fake_open = FakeTransport([FORBIDDEN, READ_FORBIDDEN])
+    with pytest.raises(HotLoadAPIError) as raised:
+        SharedVolume.open(sync_client(fake_open), SOURCE, target="kernels", tag="v1")
+    assert raised.value.code == "FORBIDDEN"
+
+    failed_commit = write_block("failed", error="quota exceeded")
+    fake_commit = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            Reply(202, failed_commit),
+            Reply(202, failed_commit),
+        ]
+    )
+    vol = SharedVolume.open(
+        sync_client(fake_commit), SOURCE, target="kernels", tag="v1"
+    )
+    assert vol is not None
+    with pytest.raises(HotLoadCommitError):
+        vol.commit(lambda _: True)
+    assert vol.commit(lambda _: True, fail_open=True) is None
+
+
 def test_fail_open_surfaces_errors_to_on_error_callback(clock: list[float]) -> None:
     open_errors: list[HotLoadError] = []
     fake_open = FakeTransport([FORBIDDEN, READ_FORBIDDEN])

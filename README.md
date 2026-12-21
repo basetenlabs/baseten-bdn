@@ -264,7 +264,10 @@ Read and writable attachments differ in these ways:
 
 When many replicas share one writable cache volume (such as compiled artifacts
 or tuned kernel configs), `SharedVolume` wraps the multi-writer lifecycle on
-top of `HotLoadClient`:
+top of `HotLoadClient`. It falls back to a read-only mount when write access is
+refused or another writer holds the claim, retries once on `REF_MOVED` during
+`commit`, and detaches an owned mount on `close`. See the `SharedVolume`
+docstrings for reuse, ownership, and retry details.
 
 ```python
 from pathlib import Path
@@ -277,6 +280,7 @@ with HotLoadClient() as hotload:
         target="kernels",
         tag="v1",
         timeout_sec=30.0,
+        fail_open=True,
     )
     if volume is not None:
         with volume:
@@ -290,23 +294,9 @@ with HotLoadClient() as hotload:
                 volume.commit(apply, timeout_sec=60.0)
 ```
 
-`SharedVolume.open` falls back to a read-only attach (setting
-`fallback_reason`) when write access is refused or another writer holds
-`CLAIM_HELD`, and adopts a matching ready attachment after an attach timeout.
-On `TARGET_IN_USE`, it never detaches another source or mode: a writable open
-reuses and takes ownership of this pod's existing writable attachment of the
-same source (so a restarted process can commit and detach it), whereas a found
-unfiltered read-only attachment (reused or re-pinned) and any attachment reused
-by a read-only open or fallback are not owned. A read attach that the daemon
-answers by moving an existing read attachment of the same volume in place
-(`202`, same `id`) is treated as owned and detached on `close`. Use one
-`SharedVolume` per target at a time. By default (`fail_open=True`), Hot Load
-errors log a warning and return `None` so startup is not blocked; pass
-`fail_open=False` to raise instead. On `REF_MOVED` (when `expect` is not set),
-`commit` detaches the stale mount, attaches a fresh writable mount of the
-source, calls `apply_changes` again on the new mount path, and commits once
-more before giving up. `close` performs a best-effort detach with a short
-default timeout, retrying `COMMIT_IN_FLIGHT` within its deadline.
+By default (`fail_open=False`), Hot Load errors raise; pass `fail_open=True` to
+log a warning and return `None` instead so cache unavailability does not block
+startup.
 
 ## GPU snapshot hooks
 

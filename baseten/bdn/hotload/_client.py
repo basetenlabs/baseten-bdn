@@ -34,7 +34,6 @@ Wire contract (HTTP+JSON over the socket):
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import threading
 import time
@@ -66,7 +65,6 @@ from baseten.bdn.hotload._models import (
     WriteStatus,
 )
 
-SOCKET_PATH_ENV = "BDN_HOTLOAD_SOCKET"
 DEFAULT_SOCKET_PATH = Path("/bdn/hotload.sock")
 DEFAULT_REQUEST_TIMEOUT_SEC = 600.0
 DEFAULT_MAX_RETRIES = 2
@@ -160,7 +158,7 @@ class HotLoadClient:
     def __init__(
         self,
         *,
-        socket_path: str | Path | None = None,
+        socket_path: str | Path = DEFAULT_SOCKET_PATH,
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_interval_sec: float = DEFAULT_RETRY_INTERVAL_SEC,
@@ -170,9 +168,7 @@ class HotLoadClient:
         """Create a synchronous Hot Load client.
 
         Args:
-            socket_path: The pod's Hot Load socket. Defaults to the
-                ``BDN_HOTLOAD_SOCKET`` environment variable when set and
-                non-empty, otherwise ``/bdn/hotload.sock``.
+            socket_path: The pod's Hot Load socket.
             request_timeout_sec: Bound on one attach or detach; see
                 :attr:`HotLoadClientOptions.request_timeout_sec`.
             max_retries: Retries after the first attempt.
@@ -185,7 +181,7 @@ class HotLoadClient:
                 ``False`` for *http_client_override*.
         """
         self._options = HotLoadClientOptions(
-            socket_path=_resolve_socket_path(socket_path),
+            socket_path=Path(socket_path),
             request_timeout_sec=request_timeout_sec,
             max_retries=max_retries,
             retry_interval_sec=retry_interval_sec,
@@ -392,7 +388,7 @@ class HotLoadClient:
         timeout_sec: float | None = None,
         idempotency_key: str | None = None,
         poll_interval_sec: float | None = None,
-        cancel: Cancel | None = None,
+        cancel: threading.Event | Callable[[], bool] | None = None,
     ) -> CommittedVersion:
         """Publish a writable attachment's writes and return the version.
 
@@ -673,7 +669,7 @@ class AsyncHotLoadClient:
     def __init__(
         self,
         *,
-        socket_path: str | Path | None = None,
+        socket_path: str | Path = DEFAULT_SOCKET_PATH,
         request_timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_interval_sec: float = DEFAULT_RETRY_INTERVAL_SEC,
@@ -682,7 +678,7 @@ class AsyncHotLoadClient:
     ) -> None:
         """Create an asynchronous Hot Load client. Arguments as :class:`HotLoadClient`."""
         self._options = HotLoadClientOptions(
-            socket_path=_resolve_socket_path(socket_path),
+            socket_path=Path(socket_path),
             request_timeout_sec=request_timeout_sec,
             max_retries=max_retries,
             retry_interval_sec=retry_interval_sec,
@@ -915,13 +911,6 @@ class AsyncHotLoadClient:
 
 class _AttachmentList(BaseModel):
     volumes: list[VolumeAttachment]
-
-
-def _resolve_socket_path(socket_path: str | Path | None) -> Path:
-    if socket_path is not None:
-        return Path(socket_path)
-    env = os.environ.get(SOCKET_PATH_ENV, "").strip()
-    return Path(env) if env else DEFAULT_SOCKET_PATH
 
 
 def _poll_interval(poll_interval_sec: float | None) -> float:

@@ -52,8 +52,9 @@ _CLEANUP_TIMEOUT_SEC = 2.0
 class SharedVolume:
     """One shared volume attached through :class:`HotLoadClient`.
 
-    Open through :meth:`open`. Usable as a context manager; exiting calls
-    :meth:`close`, which performs a best-effort detach of an owned attachment.
+    Open through :meth:`open`; use one instance per target at a time. Usable as
+    a context manager; exiting calls :meth:`close`, which performs a best-effort
+    detach of an owned attachment.
     """
 
     def __init__(
@@ -91,7 +92,7 @@ class SharedVolume:
 
     @property
     def fallback_reason(self) -> str | None:
-        """Why a requested writable open fell back to read-only, if it did."""
+        """Why a writable open fell back to read-only, or ``None`` if it did not."""
         return self._fallback_reason
 
     @property
@@ -109,7 +110,7 @@ class SharedVolume:
         tag: str | None = None,
         writable: bool = True,
         timeout_sec: float | None = None,
-        fail_open: bool = True,
+        fail_open: bool = False,
         on_error: Callable[[HotLoadError], None] | None = None,
         if_missing: Literal["empty"] | None = "empty",
         claim_key: str | None = None,
@@ -122,12 +123,19 @@ class SharedVolume:
 
         Falls back to read-only (setting :attr:`fallback_reason`) on HTTP 403,
         ``PERMISSION_DENIED``, ``FORBIDDEN``, or ``CLAIM_HELD`` (without
-        retrying ``CLAIM_HELD`` first). On ``TARGET_IN_USE``, reuses this pod's
-        own ``READY`` writable mount (taking ownership so :meth:`close` cleans
-        it up) or re-pins its own unfiltered read-only mount (without taking
-        ownership). On attach timeout, adopts a matching ``READY`` attachment
-        within *timeout_sec*. When *fail_open* is ``True`` (default), Hot Load
-        errors log a warning, invoke *on_error* if given, and return ``None``.
+        retrying ``CLAIM_HELD``), and adopts a matching ``READY`` attachment on
+        attach timeout within *timeout_sec*. On ``TARGET_IN_USE``, never
+        detaches another source or mode: a writable open reuses and takes
+        ownership of this pod's matching ``READY`` writable mount, while a
+        found unfiltered read-only mount (reused or re-pinned) and any mount
+        reused by a read-only open or fallback are not owned (a read attach
+        moved in place by the daemon is owned).
+
+        Returns a :class:`SharedVolume`, or ``None`` when *fail_open* is
+        ``True`` and a :class:`HotLoadError` occurs (logging a warning and
+        calling *on_error* if given). Raises :class:`ValueError` on invalid
+        arguments and :class:`HotLoadError` on attach failure when *fail_open*
+        is ``False`` (default).
         """
         deadline = _deadline(client.options, timeout_sec)
         write_kwargs: dict[str, Any] = {
@@ -180,17 +188,22 @@ class SharedVolume:
         timeout_sec: float | None = None,
         fail_open: bool | None = None,
         poll_interval_sec: float | None = None,
-        cancel: Cancel | None = None,
+        cancel: threading.Event | Callable[[], bool] | None = None,
     ) -> CommittedVersion | None:
         """Apply changes to the mount and publish them as a new version.
 
         Calls ``apply_changes(self.path)`` and commits only when it returns
-        ``True``. On ``REF_MOVED`` without *expect*, detaches the stale mount,
-        attaches a fresh writable mount of the source, re-runs *apply_changes*
-        on the fresh path, and commits once more before giving up. Concurrent
-        commits run one at a time. Returns ``None`` when read-only, when
-        *apply_changes* returns ``False``, or when *fail_open* handles a Hot
-        Load error (invoking *on_error* if set).
+        ``True``; concurrent commits run one at a time. On ``REF_MOVED``
+        without *expect*, detaches the stale mount, attaches a fresh writable
+        mount of the source, re-runs *apply_changes* on the fresh path, and
+        commits once more before giving up.
+
+        Returns the :class:`CommittedVersion`, or ``None`` when read-only, when
+        *apply_changes* returns ``False``, or when fail-open suppresses a
+        :class:`HotLoadError` (logging a warning and calling *on_error* if
+        set). *fail_open* inherits the :meth:`open` setting when ``None``.
+        Raises :class:`TypeError` or :class:`ValueError` on invalid arguments,
+        and :class:`HotLoadError` on failure when not failing open.
         """
         if isinstance(tags, str):
             raise TypeError("tags must be a sequence of tag names, not one string")
@@ -255,13 +268,15 @@ class SharedVolume:
         *,
         timeout_sec: float | None = None,
         poll_interval_sec: float | None = None,
-        cancel: Cancel | None = None,
+        cancel: threading.Event | Callable[[], bool] | None = None,
     ) -> None:
         """Best-effort detach of an owned attachment within *timeout_sec*.
 
         Defaults to a short bounded timeout, retries on ``COMMIT_IN_FLIGHT``,
-        respects *poll_interval_sec* and *cancel*, never raises
-        :class:`HotLoadError`, and can be retried after failure.
+        respects *poll_interval_sec* and *cancel*, and can be retried if detach
+        fails. Always fails open on :class:`HotLoadError` (logging a warning
+        and calling *on_error* if set) and returns ``None``. Raises
+        :class:`ValueError` on invalid timeout or poll interval.
         """
         if poll_interval_sec is not None and poll_interval_sec <= 0:
             raise ValueError("poll_interval_sec must be positive")

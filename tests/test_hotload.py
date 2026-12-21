@@ -1485,21 +1485,6 @@ async def test_unknown_effective_policy_is_a_protocol_error(asynchronous: bool) 
     assert len(fake.requests) == 1
 
 
-def test_default_client_honors_bdn_hotload_socket_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("BDN_HOTLOAD_SOCKET", "/tmp/custom-hotload.sock")
-    with HotLoadClient() as client:
-        assert client.options.socket_path.as_posix() == "/tmp/custom-hotload.sock"
-    with HotLoadClient(socket_path="/tmp/override.sock") as explicit:
-        assert explicit.options.socket_path.as_posix() == "/tmp/override.sock"
-    async_cl = AsyncHotLoadClient()
-    assert async_cl.options.socket_path.as_posix() == "/tmp/custom-hotload.sock"
-    monkeypatch.setenv("BDN_HOTLOAD_SOCKET", "   ")
-    with HotLoadClient() as blank:
-        assert blank.options.socket_path.as_posix() == "/bdn/hotload.sock"
-
-
 def test_commit_clamps_poll_sleep_to_deadline_and_respects_poll_interval(
     clock: list[float],
 ) -> None:
