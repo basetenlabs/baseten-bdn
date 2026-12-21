@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import http.server
+import inspect
+import json
 import logging
+import socketserver
 import subprocess
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -1100,6 +1105,8 @@ def test_commit_and_close_respect_poll_interval_and_cancel(
 
     def close_handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
+        if request.method == "POST":
+            return httpx.Response(202, json=WRITABLE_ATTACHMENT)
         calls += 1
         return httpx.Response(
             409,
@@ -1112,17 +1119,10 @@ def test_commit_and_close_respect_poll_interval_and_cancel(
         ),
         retry_interval_sec=0,
     )
-    fake_vol = SharedVolume(
-        close_client,
-        SOURCE,
-        "kernels",
-        volume.attachment,
-        True,
-        None,
-        True,
-        True,
-        {"tag": "v1"},
+    fake_vol = SharedVolume.open(
+        close_client, SOURCE, target="kernels", tag="v1", fail_open=True
     )
+    assert fake_vol is not None
     clock[0] = 0.0
     fake_vol.close(timeout_sec=5.0, poll_interval_sec=0.05, cancel=stop_after_two)
     assert calls == 2
@@ -1228,18 +1228,33 @@ def test_concurrent_commits_serialize_ref_moved_reattach_and_close_detaches_fres
 
 
 def test_commit_waiting_on_another_commit_honours_its_timeout() -> None:
-    from baseten.bdn.hotload._shared import _acquire_by
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(202, COMMITTED_V1)])
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
 
-    lock = threading.Lock()
-    lock.acquire()
+    in_apply = threading.Event()
+    release_apply = threading.Event()
+
+    def slow_apply(_: Path) -> bool:
+        in_apply.set()
+        release_apply.wait(timeout=5.0)
+        return True
+
+    t1 = threading.Thread(target=lambda: volume.commit(slow_apply))
+    t1.start()
+    assert in_apply.wait(timeout=2.0)
+
     start = time.monotonic()
-    with (
-        pytest.raises(HotLoadTimeoutError, match="waiting for another commit"),
-        _acquire_by(lock, time.monotonic() + 0.2, "/seeds"),
-    ):
-        pass
+    try:
+        with pytest.raises(HotLoadTimeoutError, match="waiting for another commit"):
+            volume.commit(lambda _: True, timeout_sec=0.15)
+    finally:
+        release_apply.set()
+        t1.join(timeout=5.0)
+
     assert time.monotonic() - start < 1.0
-    lock.release()
 
 
 def test_open_repin_failed_attachment_does_not_detach_unowned_mount() -> None:
@@ -1557,3 +1572,217 @@ def test_close_on_detached_or_unowned_skips_commit_lock_and_cancel(
     assert errors == []
     assert caplog.records == []
     assert len(fake.requests) == before
+
+
+def test_shared_volume_cannot_be_constructed_directly() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT)])
+    client = sync_client(fake)
+    vol = SharedVolume.open(client, SOURCE, target="kernels", tag="v1")
+    ctor: Any = SharedVolume
+
+    with pytest.raises(TypeError):
+        ctor(
+            client,
+            SOURCE,
+            "kernels",
+            vol.attachment,
+            True,
+            None,
+            False,
+            True,
+            {"tag": "v1"},
+        )
+    with pytest.raises(TypeError, match="SharedVolume.open"):
+        SharedVolume(
+            _token=object(),
+            client=client,
+            source=SOURCE,
+            target="kernels",
+            att=vol.attachment,
+            writable=True,
+            fallback_reason=None,
+            fail_open=False,
+            owns=True,
+            write_kwargs={"tag": "v1"},
+        )
+
+
+def test_commit_timeout_after_close_still_detaches_within_cleanup_budget(
+    clock: list[float],
+) -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(204)])
+    errors: list[HotLoadError] = []
+    volume = SharedVolume.open(
+        sync_client(fake),
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=False,
+        on_error=errors.append,
+    )
+    assert volume is not None
+
+    def overrun_and_close(_: Path) -> bool:
+        volume.close(timeout_sec=0.5)
+        clock[0] += 5.0
+        return True
+
+    with pytest.raises(HotLoadError, match="closed"):
+        volume.commit(overrun_and_close, timeout_sec=1.0)
+
+    assert errors == []
+    assert [(req.method, req.path) for req in fake.requests] == [
+        ("POST", "/v1/hotload/volumes"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+    ]
+
+    volume.close()
+    assert len(fake.requests) == 2
+
+
+def test_close_honours_explicit_poll_interval_below_retry_interval(
+    clock: list[float],
+) -> None:
+    busy = Reply(
+        409,
+        {
+            "code": "COMMIT_IN_FLIGHT",
+            "message": "attachment has a commit in flight",
+            "retryable": False,
+        },
+    )
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), busy, busy, Reply(204)])
+    # Use the default retry_interval_sec (0.1s), larger than poll_interval_sec (0.02s).
+    client = HotLoadClient(http_client_override=fake.sync_client())
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    volume.close(timeout_sec=5.0, poll_interval_sec=0.02)
+
+    assert clock[0] == pytest.approx(0.04)
+    assert [req.method for req in fake.requests] == [
+        "POST",
+        "DELETE",
+        "DELETE",
+        "DELETE",
+    ]
+
+
+def test_open_repin_unconfirmed_watch_warns_at_caller() -> None:
+    watched = {**READ_ATTACHMENT, "update_policy": "watch"}
+    unconfirmed = {**REPINNED_READ_ATTACHMENT, "update_policy": "pinned"}
+    fake = FakeTransport(
+        [
+            TARGET_IN_USE,
+            Reply(200, {"volumes": [watched]}),
+            Reply(202, unconfirmed),
+        ]
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        frame = inspect.currentframe()
+        assert frame is not None
+        open_line = frame.f_lineno + 1
+        volume = SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1"
+        )
+
+    assert volume is not None
+    assert len(caught) == 1
+    assert caught[0].category is UserWarning
+    assert "watching was not confirmed" in str(caught[0].message)
+    assert caught[0].filename == __file__
+    assert caught[0].lineno == open_line
+
+
+class _ThreadingUnixHTTPServer(
+    socketserver.ThreadingMixIn, socketserver.UnixStreamServer
+):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def test_unix_socket_shared_volume_round_trip(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets require POSIX")
+
+    sock_path = tmp_path / "hl.sock"
+    mount_dir = tmp_path / "mount"
+    mount_dir.mkdir()
+    att = {**WRITABLE_ATTACHMENT, "path": str(mount_dir)}
+    seen: list[tuple[str, str]] = []
+
+    class DaemonHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def address_string(self) -> str:
+            return "unix"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, status: int, body: dict[str, Any] | None = None) -> None:
+            raw = b"" if body is None else json.dumps(body).encode()
+            self.send_response(status)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            if raw:
+                self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            seen.append(("POST", self.path))
+            if self.path == "/v1/hotload/volumes":
+                self._send_json(202, att)
+            elif self.path == f"/v1/hotload/volumes/{WRITABLE_ID}:commit":
+                self._send_json(202, write_block("committing"))
+            else:
+                self._send_json(404, NOT_FOUND.body)
+
+        def do_GET(self) -> None:
+            seen.append(("GET", self.path))
+            if self.path == f"/v1/hotload/volumes/{WRITABLE_ID}":
+                self._send_json(200, {**att, "write": COMMITTED_V1})
+            else:
+                self._send_json(404, NOT_FOUND.body)
+
+        def do_DELETE(self) -> None:
+            seen.append(("DELETE", self.path))
+            self._send_json(204)
+
+    server = _ThreadingUnixHTTPServer(str(sock_path), DaemonHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with (
+            HotLoadClient(socket_path=sock_path, request_timeout_sec=5.0) as client,
+            SharedVolume.open(client, SOURCE, target="kernels", tag="v1") as vol,
+        ):
+            assert vol.writable is True
+            assert vol.path == mount_dir
+
+            def write_file(path: Path) -> bool:
+                (path / "weights.bin").write_bytes(b"ok")
+                return True
+
+            version = vol.commit(write_file, poll_interval_sec=0.01)
+            assert version == VERSION_V1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert (mount_dir / "weights.bin").read_bytes() == b"ok"
+    assert seen == [
+        ("POST", "/v1/hotload/volumes"),
+        ("POST", f"/v1/hotload/volumes/{WRITABLE_ID}:commit"),
+        ("GET", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+        ("DELETE", f"/v1/hotload/volumes/{WRITABLE_ID}"),
+    ]

@@ -71,7 +71,7 @@ DEFAULT_REQUEST_TIMEOUT_SEC = 600.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_INTERVAL_SEC = 0.1
 
-Cancel = threading.Event | Callable[[], bool]
+_Cancel = threading.Event | Callable[[], bool]
 
 # httpx requires an absolute URL even when the transport is a Unix socket; the
 # host is never resolved, so any stable placeholder works.
@@ -348,7 +348,8 @@ class HotLoadClient:
         privileged_xattrs: bool = False,
         deadline: float,
         stop_on_codes: frozenset[str] = frozenset(),
-        cancel: Cancel | None = None,
+        cancel: _Cancel | None = None,
+        stacklevel: int = 4,
     ) -> VolumeAttachment:
         request = _attach_request(
             source,
@@ -376,7 +377,7 @@ class HotLoadClient:
             cancel=cancel,
         )
         return _ready_attachment(
-            _parse(VolumeAttachment, body), update_policy, stacklevel=4
+            _parse(VolumeAttachment, body), update_policy, stacklevel=stacklevel
         )
 
     def commit(
@@ -462,7 +463,7 @@ class HotLoadClient:
         deadline: float,
         idempotency_key: str | None = None,
         poll_interval_sec: float | None = None,
-        cancel: Cancel | None = None,
+        cancel: _Cancel | None = None,
     ) -> CommittedVersion:
         poll = _poll_interval(poll_interval_sec)
         key = _commit_key(idempotency_key)
@@ -525,7 +526,7 @@ class HotLoadClient:
         attachment_id: str,
         *,
         deadline: float | None = None,
-        cancel: Cancel | None = None,
+        cancel: _Cancel | None = None,
     ) -> None:
         self._request(
             "DELETE", _volume_path(attachment_id), deadline=deadline, cancel=cancel
@@ -564,20 +565,21 @@ class HotLoadClient:
         deadline: float,
         *,
         poll_interval_sec: float,
-        cancel: Cancel | None = None,
+        cancel: _Cancel | None = None,
     ) -> CommittedVersion:
         while True:
             if _is_cancelled(cancel):
                 raise _commit_cancelled(attachment_id, key)
             write: WriteStatus | None = None
             failure: HotLoadError | None = None
+            final = time.monotonic() >= deadline
             try:
                 body = self._request(
                     "GET",
                     _volume_path(attachment_id),
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
                     deadline=deadline,
-                    check_deadline=False,
+                    check_deadline=not final,
                     cancel=cancel,
                 )
                 write = _polled_write(_parse(VolumeAttachment, body), key)
@@ -604,7 +606,7 @@ class HotLoadClient:
         deadline: float | None = None,
         check_deadline: bool = True,
         stop_on_codes: frozenset[str] = frozenset(),
-        cancel: Cancel | None = None,
+        cancel: _Cancel | None = None,
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
         attempt = 0
@@ -839,13 +841,14 @@ class AsyncHotLoadClient:
         while True:
             write: WriteStatus | None = None
             failure: HotLoadError | None = None
+            final = time.monotonic() >= deadline
             try:
                 body = await self._request(
                     "GET",
                     _volume_path(attachment_id),
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
                     deadline=deadline,
-                    check_deadline=False,
+                    check_deadline=not final,
                 )
                 write = _polled_write(_parse(VolumeAttachment, body), key)
             except HotLoadError as error:
@@ -926,7 +929,7 @@ def _poll_interval(poll_interval_sec: float | None) -> float:
     return poll_interval_sec
 
 
-def _is_cancelled(cancel: Cancel | None) -> bool:
+def _is_cancelled(cancel: _Cancel | None) -> bool:
     if cancel is None:
         return False
     return cancel.is_set() if isinstance(cancel, threading.Event) else bool(cancel())
@@ -935,7 +938,7 @@ def _is_cancelled(cancel: Cancel | None) -> bool:
 _CANCEL_POLL_SLICE_SEC = 0.1
 
 
-def _sleep_or_cancel(seconds: float, cancel: Cancel | None) -> bool:
+def _sleep_or_cancel(seconds: float, cancel: _Cancel | None) -> bool:
     if _is_cancelled(cancel):
         return True
     if seconds <= 0:
@@ -1069,11 +1072,14 @@ def _attempts(options: HotLoadClientOptions, max_retries: int | None) -> int:
 def _attempt_timeout(
     options: HotLoadClientOptions, timeout_sec: float | None, deadline: float | None
 ) -> httpx.Timeout:
-    read_timeout_sec = (
-        options.request_timeout_sec if timeout_sec is None else timeout_sec
-    )
-    if deadline is not None:
-        read_timeout_sec = min(read_timeout_sec, _remaining(deadline))
+    if deadline is None:
+        read_timeout_sec = (
+            options.request_timeout_sec if timeout_sec is None else timeout_sec
+        )
+    elif timeout_sec is None:
+        read_timeout_sec = _remaining(deadline)
+    else:
+        read_timeout_sec = min(timeout_sec, _remaining(deadline))
     return _request_timeout(read_timeout_sec)
 
 

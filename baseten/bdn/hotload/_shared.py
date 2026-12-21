@@ -20,8 +20,8 @@ from typing import Any, Literal, Self, overload
 
 from baseten.bdn.hotload._client import (
     _CANCEL_POLL_SLICE_SEC,
-    Cancel,
     HotLoadClient,
+    _Cancel,
     _deadline,
     _is_cancelled,
     _out_of_time,
@@ -49,6 +49,7 @@ _DEFAULT_CLOSE_TIMEOUT_SEC = 10.0
 _ADOPT_LOOKUP_TIMEOUT_SEC = 2.0
 _ADOPT_RESERVE_FRACTION = 0.2
 _CLEANUP_TIMEOUT_SEC = 2.0
+_OPEN_TOKEN = object()
 
 
 class SharedVolume:
@@ -61,6 +62,8 @@ class SharedVolume:
 
     def __init__(
         self,
+        *,
+        _token: object,
         client: HotLoadClient,
         source: str,
         target: str,
@@ -72,6 +75,10 @@ class SharedVolume:
         write_kwargs: dict[str, Any],
         on_error: Callable[[HotLoadError], None] | None = None,
     ) -> None:
+        if _token is not _OPEN_TOKEN:
+            raise TypeError(
+                "SharedVolume cannot be constructed directly; use SharedVolume.open()"
+            )
         self._client = client
         self._source, self._target = source, target
         self._attachment, self._writable = att, writable
@@ -176,11 +183,54 @@ class SharedVolume:
         reused by a read-only open or fallback are not owned (a read attach
         moved in place by the daemon is owned).
 
-        Returns a :class:`SharedVolume`, or ``None`` when *fail_open* is
-        ``True`` and a :class:`HotLoadError` occurs (logging a warning and
-        calling *on_error* if given). Raises :class:`ValueError` on invalid
-        arguments and :class:`HotLoadError` on attach failure when *fail_open*
-        is ``False`` (default).
+        Args:
+            client: Synchronous Hot Load client used for attach, commit, and
+                detach requests.
+            source: A BDN volume ref, ``bdn:<namespace>/<volume>`` optionally
+                pinned with ``@<digest>`` or ``:<tag>``.
+            target: One directory name below ``/bdn/mounts``.
+            tag: Tag the writer means to publish, and the default tag for
+                :meth:`commit` when *tags* is ``None``. Ignored on attach when
+                *writable* is ``False`` or on read-only fallback.
+            writable: Whether to request a writable mount. When ``False``,
+                attaches read-only and ignores the write arguments (*tag*,
+                *if_missing*, *claim_key*, *on_abort*, *recovery_ttl_sec*,
+                *durability*, *write_buffer_bytes*).
+            timeout_sec: Overall bound on opening the volume, including
+                read-only fallback and timeout adoption. Defaults to the
+                client's request timeout.
+            fail_open: When ``True``, log a warning, call *on_error* if set,
+                and return ``None`` on :class:`HotLoadError`. Also inherited
+                as the default for :meth:`commit`.
+            on_error: Optional callback invoked with the suppressed
+                :class:`HotLoadError` whenever a fail-open :meth:`open`,
+                fail-open :meth:`commit`, or best-effort detach (including
+                :meth:`close`) fails.
+            if_missing: Defaults to ``"empty"``, mounting an empty tree when
+                *source* does not resolve; pass ``None`` to fail with
+                ``SOURCE_RESOLUTION_FAILED`` instead. Ignored when *writable*
+                is ``False``.
+            claim_key: Upload claim key for an empty seed; see
+                :meth:`HotLoadClient.attach`. Ignored when *writable* is
+                ``False``.
+            on_abort: What uncommitted writes become if the pod goes away
+                (``"recover"`` or ``"discard"``). Ignored when *writable* is
+                ``False``.
+            recovery_ttl_sec: Lifetime of a recovery version in seconds.
+                Ignored when *writable* is ``False``.
+            durability: What ``fsync`` promises on the mount (``"fsync"`` or
+                ``"commit"``). Ignored when *writable* is ``False``.
+            write_buffer_bytes: Unsealed write buffer bound in bytes. Ignored
+                when *writable* is ``False``.
+
+        Returns:
+            A :class:`SharedVolume`, or ``None`` when *fail_open* is ``True``
+            and a :class:`HotLoadError` occurs.
+
+        Raises:
+            ValueError: Invalid arguments (e.g. non-positive or NaN
+                *timeout_sec*).
+            HotLoadError: Attach failed and *fail_open* is ``False``.
         """
         deadline = _deadline(client.options, timeout_sec)
         write_kwargs: dict[str, Any] = {
@@ -194,7 +244,13 @@ class SharedVolume:
         }
         try:
             att, is_rw, reason, owns = _open_attachment(
-                client, source, target, writable, write_kwargs, deadline
+                client,
+                source,
+                target,
+                writable,
+                write_kwargs,
+                deadline,
+                stacklevel=4,
             )
         except HotLoadError as err:
             if not fail_open:
@@ -211,15 +267,16 @@ class SharedVolume:
                 on_error(err)
             return None
         return cls(
-            client,
-            source,
-            target,
-            att,
-            is_rw,
-            reason,
-            fail_open,
-            owns,
-            write_kwargs,
+            _token=_OPEN_TOKEN,
+            client=client,
+            source=source,
+            target=target,
+            att=att,
+            writable=is_rw,
+            fallback_reason=reason,
+            fail_open=fail_open,
+            owns=owns,
+            write_kwargs=write_kwargs,
             on_error=on_error,
         )
 
@@ -243,12 +300,41 @@ class SharedVolume:
         mount of the source, re-runs *apply_changes* on the fresh path, and
         commits once more before giving up.
 
-        Returns the :class:`CommittedVersion`, or ``None`` when read-only, when
-        *apply_changes* returns ``False``, or when fail-open suppresses a
-        :class:`HotLoadError` (logging a warning and calling *on_error* if
-        set). *fail_open* inherits the :meth:`open` setting when ``None``.
-        Raises :class:`TypeError` or :class:`ValueError` on invalid arguments,
-        and :class:`HotLoadError` on failure when not failing open.
+        Args:
+            apply_changes: Callback called with the mount path to write
+                changes; return ``True`` to commit or ``False`` to skip. May
+                be called again on a fresh mount after ``REF_MOVED``.
+            tags: Tags to set on the committed version. When ``None``,
+                inherits the *tag* passed to :meth:`open` (or no tags if
+                *tag* was ``None``). Pass an empty sequence ``()`` to publish
+                without tags.
+            update_head: Whether the version becomes the volume's head.
+            expect: Expected ref digests before moving; see
+                :meth:`HotLoadClient.commit`. When set, ``REF_MOVED`` is not
+                retried.
+            timeout_sec: Overall bound on waiting for the commit lock,
+                committing, and any ``REF_MOVED`` recovery. Defaults to the
+                client's request timeout.
+            fail_open: When ``True``, suppress :class:`HotLoadError` (logging
+                a warning, calling *on_error* if set on :meth:`open`, and
+                returning ``None``). Inherits the :meth:`open` setting when
+                ``None``.
+            poll_interval_sec: Pause between status polls while waiting for
+                the commit to settle and between ``COMMIT_IN_FLIGHT`` detach
+                retries during recovery or cleanup.
+            cancel: Optional :class:`threading.Event` or zero-arg predicate
+                returning ``True`` to abort waiting early.
+
+        Returns:
+            The :class:`CommittedVersion`, or ``None`` when read-only, when
+            *apply_changes* returns ``False``, or when fail-open suppresses a
+            :class:`HotLoadError`.
+
+        Raises:
+            TypeError: *tags* is a single string instead of a sequence of tag
+                names.
+            ValueError: Invalid *timeout_sec* or *poll_interval_sec*.
+            HotLoadError: Commit failed and *fail_open* is ``False``.
         """
         if isinstance(tags, str):
             raise TypeError("tags must be a sequence of tag names, not one string")
@@ -306,7 +392,7 @@ class SharedVolume:
                             cancel=cancel,
                         )
                 finally:
-                    self._cleanup_if_closed(deadline, poll_interval_sec)
+                    self._cleanup_if_closed(poll_interval_sec)
         except HotLoadError as err:
             if not open_fail:
                 raise
@@ -329,8 +415,19 @@ class SharedVolume:
         Defaults to a short bounded timeout, retries on ``COMMIT_IN_FLIGHT``,
         respects *poll_interval_sec* and *cancel*, and can be retried if detach
         fails. Always fails open on :class:`HotLoadError` (logging a warning
-        and calling *on_error* if set) and returns ``None``. Raises
-        :class:`ValueError` on invalid timeout or poll interval.
+        and calling *on_error* if set on :meth:`open`) and returns ``None``.
+
+        Args:
+            timeout_sec: Bound on waiting for an in-flight commit and
+                detaching an owned attachment. Defaults to
+                ``min(client.options.request_timeout_sec, 10.0)``.
+            poll_interval_sec: Pause between ``COMMIT_IN_FLIGHT`` detach
+                retries when the daemon does not specify ``retry_after_sec``.
+            cancel: Optional :class:`threading.Event` or zero-arg predicate
+                returning ``True`` to abort waiting early.
+
+        Raises:
+            ValueError: Invalid *timeout_sec* or *poll_interval_sec*.
         """
         if poll_interval_sec is not None:
             _poll_interval(poll_interval_sec)
@@ -385,9 +482,7 @@ class SharedVolume:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def _cleanup_if_closed(
-        self, deadline: float, poll_interval_sec: float | None
-    ) -> None:
+    def _cleanup_if_closed(self, poll_interval_sec: float | None) -> None:
         try:
             with self._lock:
                 if not (self._closed and not self._detached and self._owns_attachment):
@@ -397,7 +492,7 @@ class SharedVolume:
                 self._client,
                 detach_id,
                 self._target,
-                min(deadline, time.monotonic() + _CLEANUP_TIMEOUT_SEC),
+                time.monotonic() + _CLEANUP_TIMEOUT_SEC,
                 poll_interval_sec=poll_interval_sec,
                 on_error=self._on_error,
             ):
@@ -417,7 +512,7 @@ class SharedVolume:
         deadline: float,
         *,
         poll_interval_sec: float | None,
-        cancel: Cancel | None,
+        cancel: _Cancel | None,
     ) -> CommittedVersion | None:
         closed_err = HotLoadError(f"shared volume {self._target!r} is closed")
         with self._lock:
@@ -478,7 +573,7 @@ def _acquire_by(
     lock: threading.Lock,
     deadline: float,
     target: str,
-    cancel: Cancel | None = None,
+    cancel: _Cancel | None = None,
     op: str = "commit",
 ) -> Iterator[None]:
     while True:
@@ -507,6 +602,8 @@ def _open_attachment(
     writable: bool,
     write_kwargs: dict[str, Any],
     deadline: float,
+    *,
+    stacklevel: int = 4,
 ) -> tuple[VolumeAttachment, bool, str | None, bool]:
     mode = AttachmentMode.WRITABLE if writable else AttachmentMode.READ
     reason: str | None = None
@@ -518,7 +615,14 @@ def _open_attachment(
                 _WRITE_REFUSAL_CODES if mode is AttachmentMode.WRITABLE else frozenset()
             )
             att = _attach_or_adopt(
-                client, source, target, mode, deadline, extra, stop_on_codes=stop_on
+                client,
+                source,
+                target,
+                mode,
+                deadline,
+                extra,
+                stop_on_codes=stop_on,
+                stacklevel=stacklevel + 1,
             )
             return att, mode is AttachmentMode.WRITABLE, reason, True
         except HotLoadError as err:
@@ -564,6 +668,7 @@ def _open_attachment(
                                 policy,
                                 allow_adopt=False,
                                 cleanup_failed=False,
+                                stacklevel=stacklevel + 1,
                             )
                             return repinned, False, reason, False
             if prior_err is not None:
@@ -582,7 +687,8 @@ def _attach_or_adopt(
     allow_adopt: bool = True,
     cleanup_failed: bool = True,
     stop_on_codes: frozenset[str] = frozenset(),
-    cancel: Cancel | None = None,
+    cancel: _Cancel | None = None,
+    stacklevel: int = 4,
 ) -> VolumeAttachment:
     if _is_cancelled(cancel):
         raise HotLoadTimeoutError(f"attach of {source} ({target!r}) was cancelled")
@@ -603,6 +709,7 @@ def _attach_or_adopt(
             deadline=attach_deadline,
             stop_on_codes=stop_on_codes,
             cancel=cancel,
+            stacklevel=stacklevel + 1,
             **extra,
         )
     except HotLoadAttachError as err:
@@ -651,7 +758,7 @@ def _detach_with_retry(
     deadline: float,
     *,
     poll_interval_sec: float | None = None,
-    cancel: Cancel | None = None,
+    cancel: _Cancel | None = None,
 ) -> None:
     while True:
         if _is_cancelled(cancel):
@@ -665,12 +772,17 @@ def _detach_with_retry(
             if err.code != "COMMIT_IN_FLIGHT":
                 raise
             if err.retry_after_sec is not None:
-                wait = max(err.retry_after_sec, _MIN_DETACH_RETRY_SEC)
+                pause = max(
+                    client.options.retry_interval_sec,
+                    err.retry_after_sec,
+                    _MIN_DETACH_RETRY_SEC,
+                )
             elif poll_interval_sec is not None:
-                wait = poll_interval_sec
+                pause = poll_interval_sec
             else:
-                wait = _COMMIT_IN_FLIGHT_POLL_SEC
-            pause = max(client.options.retry_interval_sec, wait)
+                pause = max(
+                    client.options.retry_interval_sec, _COMMIT_IN_FLIGHT_POLL_SEC
+                )
             if _out_of_time(deadline, pause):
                 raise
             if _sleep_or_cancel(pause, cancel):
@@ -684,7 +796,7 @@ def _best_effort_detach(
     deadline: float,
     *,
     poll_interval_sec: float | None = None,
-    cancel: Cancel | None = None,
+    cancel: _Cancel | None = None,
     on_error: Callable[[HotLoadError], None] | None = None,
 ) -> bool:
     try:
