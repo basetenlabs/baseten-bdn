@@ -690,7 +690,7 @@ def test_commit_ref_moved_detaches_fresh_mount_if_closed_concurrently() -> None:
             if len(seen) == 1:
                 return httpx.Response(202, json=WRITABLE_ATTACHMENT)
             # Simulate close() racing in while fresh attach is in flight.
-            volume_holder[0].close()
+            volume_holder[0].close(timeout_sec=0.05)
             return httpx.Response(202, json=FRESH_WRITABLE_ATTACHMENT)
         if request.url.path.endswith(":commit"):
             return httpx.Response(202, json=REF_MOVED_STRUCTURED)
@@ -1240,3 +1240,180 @@ def test_commit_waiting_on_another_commit_honours_its_timeout() -> None:
         pass
     assert time.monotonic() - start < 1.0
     lock.release()
+
+
+def test_open_repin_failed_attachment_does_not_detach_unowned_mount() -> None:
+    failed_repin = {**READ_ATTACHMENT, "state": "FAILED"}
+    fake = FakeTransport(
+        [
+            TARGET_IN_USE,
+            Reply(200, {"volumes": [READ_ATTACHMENT]}),
+            Reply(202, failed_repin),
+            Reply(204),
+        ]
+    )
+
+    with pytest.raises(HotLoadAttachError) as raised:
+        SharedVolume.open(
+            sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+        )
+
+    assert raised.value.attachment.id == READ_ID
+    assert [(req.method, req.path) for req in fake.requests] == [
+        ("POST", "/v1/hotload/volumes"),
+        ("GET", "/v1/hotload/volumes"),
+        ("POST", "/v1/hotload/volumes"),
+    ]
+
+
+def test_close_waits_for_concurrent_ref_moved_reattach_and_detaches_fresh() -> None:
+    in_reattach = threading.Event()
+    release_reattach = threading.Event()
+    close_done = threading.Event()
+    events: list[str] = []
+    attaches = 0
+    deletes_fresh = 0
+    lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attaches, deletes_fresh
+        path = request.url.path
+        if request.method == "POST" and path == "/v1/hotload/volumes":
+            with lock:
+                attaches += 1
+                n = attaches
+            if n == 1:
+                return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+            in_reattach.set()
+            assert release_reattach.wait(timeout=2.0)
+            events.append("reattach_returned")
+            return httpx.Response(202, json=FRESH_WRITABLE_ATTACHMENT)
+        if (
+            request.method == "POST"
+            and path == f"/v1/hotload/volumes/{WRITABLE_ID}:commit"
+        ):
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        if (
+            request.method == "POST"
+            and path == f"/v1/hotload/volumes/{FRESH_ID}:commit"
+        ):
+            events.append("fresh_committed")
+            return httpx.Response(202, json=COMMITTED_V2)
+        if request.method == "DELETE" and path == f"/v1/hotload/volumes/{WRITABLE_ID}":
+            return httpx.Response(204)
+        if request.method == "DELETE" and path == f"/v1/hotload/volumes/{FRESH_ID}":
+            with lock:
+                deletes_fresh += 1
+            events.append("delete_fresh")
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    client = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+        ),
+        retry_interval_sec=0,
+    )
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    commit_results: list[CommittedVersion | None] = []
+
+    def run_commit() -> None:
+        commit_results.append(volume.commit(lambda _: True))
+
+    def run_close() -> None:
+        volume.close(timeout_sec=5.0)
+        events.append("close_returned")
+        close_done.set()
+
+    t_commit = threading.Thread(target=run_commit)
+    t_commit.start()
+    assert in_reattach.wait(timeout=2.0)
+
+    t_close = threading.Thread(target=run_close)
+    t_close.start()
+    try:
+        # close() must wait for the in-flight re-attach rather than returning early.
+        assert not close_done.wait(timeout=0.05)
+    finally:
+        release_reattach.set()
+        t_commit.join(timeout=5.0)
+        t_close.join(timeout=5.0)
+
+    assert close_done.is_set()
+    assert deletes_fresh == 1
+    assert commit_results == [VERSION_V2]
+    assert events == [
+        "reattach_returned",
+        "fresh_committed",
+        "delete_fresh",
+        "close_returned",
+    ]
+
+
+def test_commit_waiting_on_commit_lock_honours_cancel() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(202, COMMITTED_V1)])
+    volume = SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    in_apply = threading.Event()
+    release_apply = threading.Event()
+
+    def slow_apply(_: Path) -> bool:
+        in_apply.set()
+        release_apply.wait(timeout=5.0)
+        return True
+
+    t1 = threading.Thread(target=lambda: volume.commit(slow_apply))
+    t1.start()
+    assert in_apply.wait(timeout=2.0)
+
+    cancel = threading.Event()
+    timer = threading.Timer(0.05, cancel.set)
+    timer.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(HotLoadTimeoutError, match="cancelled"):
+            volume.commit(lambda _: True, timeout_sec=2.0, cancel=cancel)
+    finally:
+        timer.cancel()
+        release_apply.set()
+        t1.join(timeout=5.0)
+
+    assert time.monotonic() - start < 0.8
+
+
+def test_open_default_fail_open_false_usable_as_context_manager() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT), Reply(204)])
+    with SharedVolume.open(
+        sync_client(fake), SOURCE, target="kernels", tag="v1"
+    ) as vol:
+        assert vol.writable is True
+    assert [req.method for req in fake.requests] == ["POST", "DELETE"]
+
+
+def test_shared_volume_rejects_nan_timeouts_and_poll_intervals() -> None:
+    fake = FakeTransport([Reply(202, WRITABLE_ATTACHMENT)])
+    client = sync_client(fake)
+    nan = float("nan")
+
+    with pytest.raises(ValueError, match="timeout_sec"):
+        SharedVolume.open(client, SOURCE, target="kernels", tag="v1", timeout_sec=nan)
+
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+    with pytest.raises(ValueError, match="timeout_sec"):
+        volume.commit(lambda _: True, timeout_sec=nan)
+    with pytest.raises(ValueError, match="poll_interval_sec"):
+        volume.commit(lambda _: True, poll_interval_sec=nan)
+    with pytest.raises(ValueError, match="timeout_sec"):
+        volume.close(timeout_sec=nan)
+    with pytest.raises(ValueError, match="poll_interval_sec"):
+        volume.close(poll_interval_sec=nan)

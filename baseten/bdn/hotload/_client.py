@@ -34,6 +34,7 @@ Wire contract (HTTP+JSON over the socket):
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import threading
 import time
@@ -139,11 +140,11 @@ class HotLoadClientOptions:
     waits that long instead, up to *request_timeout_sec* per pause."""
 
     def __post_init__(self) -> None:
-        if self.request_timeout_sec <= 0:
+        if not math.isfinite(self.request_timeout_sec) or self.request_timeout_sec <= 0:
             raise ValueError("request_timeout_sec must be positive")
         if self.max_retries < 0:
             raise ValueError("max_retries must not be negative")
-        if self.retry_interval_sec < 0:
+        if not math.isfinite(self.retry_interval_sec) or self.retry_interval_sec < 0:
             raise ValueError("retry_interval_sec must not be negative")
 
 
@@ -628,7 +629,7 @@ class HotLoadClient:
                     json=json,
                     headers=headers,
                     timeout=timeout,
-                    deadline=deadline,
+                    deadline=deadline if check_deadline else None,
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
@@ -761,7 +762,11 @@ class AsyncHotLoadClient:
         idempotency_key: str | None = None,
         poll_interval_sec: float | None = None,
     ) -> CommittedVersion:
-        """Publish a writable attachment's writes. See :meth:`HotLoadClient.commit`."""
+        """Publish a writable attachment's writes.
+
+        See :meth:`HotLoadClient.commit`; cancel the awaiting task instead of
+        passing ``cancel``.
+        """
         poll = _poll_interval(poll_interval_sec)
         key = _commit_key(idempotency_key)
         deadline = _deadline(self._options, timeout_sec)
@@ -884,7 +889,7 @@ class AsyncHotLoadClient:
                     json=json,
                     headers=headers,
                     timeout=timeout,
-                    deadline=deadline,
+                    deadline=deadline if check_deadline else None,
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
@@ -916,7 +921,7 @@ class _AttachmentList(BaseModel):
 def _poll_interval(poll_interval_sec: float | None) -> float:
     if poll_interval_sec is None:
         return _COMMIT_POLL_INTERVAL_SEC
-    if poll_interval_sec <= 0:
+    if not math.isfinite(poll_interval_sec) or poll_interval_sec <= 0:
         raise ValueError("poll_interval_sec must be positive")
     return poll_interval_sec
 
@@ -959,6 +964,18 @@ def _commit_cancelled(attachment_id: str, key: str) -> HotLoadCommitTimeoutError
     )
 
 
+def _rebuilt_response(response: httpx.Response, content: bytes) -> httpx.Response:
+    headers = response.headers.copy()
+    headers.pop("content-encoding", None)
+    headers.pop("content-length", None)
+    return httpx.Response(
+        response.status_code,
+        headers=headers,
+        content=content,
+        request=response.request,
+    )
+
+
 def _send_bounded(
     http_client: httpx.Client,
     method: str,
@@ -984,12 +1001,7 @@ def _send_bounded(
                 )
             chunks.append(chunk)
         content = b"".join(chunks)
-    return httpx.Response(
-        response.status_code,
-        headers=response.headers,
-        content=content,
-        request=response.request,
-    )
+    return _rebuilt_response(response, content)
 
 
 async def _async_send_bounded(
@@ -1017,12 +1029,7 @@ async def _async_send_bounded(
                 )
             chunks.append(chunk)
         content = b"".join(chunks)
-    return httpx.Response(
-        response.status_code,
-        headers=response.headers,
-        content=content,
-        request=response.request,
-    )
+    return _rebuilt_response(response, content)
 
 
 def _unix_socket_client(socket_path: Path, *, timeout_sec: float) -> httpx.Client:
@@ -1163,7 +1170,7 @@ def _commit_path(attachment_id: str) -> str:
 
 
 def _deadline(options: HotLoadClientOptions, timeout_sec: float | None) -> float:
-    if timeout_sec is not None and timeout_sec <= 0:
+    if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0):
         raise ValueError("timeout_sec must be positive")
     bound = options.request_timeout_sec if timeout_sec is None else timeout_sec
     return time.monotonic() + bound

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import pickle
 import threading
@@ -1621,3 +1622,120 @@ def test_callable_cancel_polls_during_long_retry_after_sleep(
     assert now[0] == pytest.approx(0.3)
     assert sleeps and all(s <= 0.1 for s in sleeps)
     assert len(fake.requests) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_bounded_request_decodes_gzip_response(asynchronous: bool) -> None:
+    compressed = gzip.compress(json.dumps(READY_ATTACHMENT).encode())
+    headers = {
+        "Content-Encoding": "gzip",
+        "Content-Length": str(len(compressed)),
+    }
+
+    if asynchronous:
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                202, headers=headers, stream=httpx.ByteStream(compressed)
+            )
+
+        client = AsyncHotLoadClient(
+            http_client_override=httpx.AsyncClient(
+                transport=httpx.MockTransport(async_handler),
+                base_url="http://bdn.local",
+            )
+        )
+        attachment = await client.attach(SOURCE, target="probe")
+    else:
+
+        def sync_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                202, headers=headers, stream=httpx.ByteStream(compressed)
+            )
+
+        sync = HotLoadClient(
+            http_client_override=httpx.Client(
+                transport=httpx.MockTransport(sync_handler), base_url="http://bdn.local"
+            )
+        )
+        attachment = sync.attach(SOURCE, target="probe")
+
+    assert attachment.id == ATTACHMENT_ID
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_commit_final_poll_at_deadline_keeps_committed_answer(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+
+    def sync_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    async def async_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", sync_sleep)
+    monkeypatch.setattr("baseten.bdn.hotload._client.asyncio.sleep", async_sleep)
+
+    polls = 0
+
+    def build_reply(request: httpx.Request) -> httpx.Response:
+        nonlocal polls
+        if request.method == "POST":
+            return httpx.Response(202, json=COMMITTING)
+        polls += 1
+        if polls == 1:
+            return httpx.Response(
+                200, json={**WRITABLE_ATTACHMENT, "write": COMMITTING}
+            )
+        # Final poll completes slightly past the 0.25s deadline with COMMITTED.
+        now[0] += 0.001
+        return httpx.Response(200, json={**WRITABLE_ATTACHMENT, "write": COMMITTED})
+
+    if asynchronous:
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            return build_reply(request)
+
+        client = AsyncHotLoadClient(
+            http_client_override=httpx.AsyncClient(
+                transport=httpx.MockTransport(async_handler),
+                base_url="http://bdn.local",
+            ),
+            retry_interval_sec=0,
+        )
+        version = await client.commit(WRITABLE_ID, tags=["epoch-5"], timeout_sec=0.25)
+    else:
+        sync = HotLoadClient(
+            http_client_override=httpx.Client(
+                transport=httpx.MockTransport(build_reply), base_url="http://bdn.local"
+            ),
+            retry_interval_sec=0,
+        )
+        version = sync.commit(WRITABLE_ID, tags=["epoch-5"], timeout_sec=0.25)
+
+    assert version == VERSION
+    assert polls == 2
+
+
+def test_client_rejects_nan_timeouts_and_intervals() -> None:
+    nan = float("nan")
+    with pytest.raises(ValueError, match="request_timeout_sec"):
+        HotLoadClientOptions(request_timeout_sec=nan)
+    with pytest.raises(ValueError, match="retry_interval_sec"):
+        HotLoadClientOptions(retry_interval_sec=nan)
+
+    fake = FakeTransport([Reply(202, COMMITTED)])
+    client = sync_client(fake)
+    with pytest.raises(ValueError, match="timeout_sec"):
+        client.commit(WRITABLE_ID, timeout_sec=nan)
+    with pytest.raises(ValueError, match="poll_interval_sec"):
+        client.commit(WRITABLE_ID, poll_interval_sec=nan)
+    assert fake.requests == []
+
+
+def test_async_commit_docstring_notes_task_cancellation() -> None:
+    doc = AsyncHotLoadClient.commit.__doc__ or ""
+    assert "cancel" in doc and "task" in doc
