@@ -1973,3 +1973,162 @@ async def test_unix_socket_slow_body_aborts_at_deadline(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5.0)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_unix_socket_commit_final_poll_succeeds_after_deadline(
+    asynchronous: bool, tmp_path: Path
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets require POSIX")
+
+    sock_path = tmp_path / "hl_final.sock"
+    polls = 0
+
+    class FinalPollHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def address_string(self) -> str:
+            return "unix"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self._send_json(202, COMMITTING)
+
+        def do_GET(self) -> None:
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                self._send_json(200, {**WRITABLE_ATTACHMENT, "write": COMMITTING})
+            else:
+                time.sleep(0.02)
+                self._send_json(200, {**WRITABLE_ATTACHMENT, "write": COMMITTED})
+
+    server = _ThreadingUnixHTTPServer(str(sock_path), FinalPollHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        if asynchronous:
+            async with AsyncHotLoadClient(
+                socket_path=sock_path, request_timeout_sec=5.0, retry_interval_sec=0
+            ) as client:
+                version = await client.commit(
+                    WRITABLE_ID,
+                    tags=["epoch-5"],
+                    timeout_sec=0.05,
+                    poll_interval_sec=0.05,
+                )
+        else:
+            with HotLoadClient(
+                socket_path=sock_path, request_timeout_sec=5.0, retry_interval_sec=0
+            ) as sync:
+                version = sync.commit(
+                    WRITABLE_ID,
+                    tags=["epoch-5"],
+                    timeout_sec=0.05,
+                    poll_interval_sec=0.05,
+                )
+        assert version == VERSION
+        assert polls == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_send_bounded_aborts_mid_read_when_cancelled() -> None:
+    cancel = threading.Event()
+    chunks_sent = 0
+
+    class DripStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            nonlocal chunks_sent
+            chunks_sent += 1
+            yield b'{"state":'
+            cancel.set()
+            chunks_sent += 1
+            yield b'"committing"'
+            chunks_sent += 1
+            yield b"}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(202, stream=DripStream())
+
+    client = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+        ),
+        max_retries=0,
+    )
+
+    with pytest.raises(HotLoadCommitTimeoutError) as raised:
+        client.commit(WRITABLE_ID, timeout_sec=10.0, cancel=cancel)
+
+    assert isinstance(raised.value.__cause__, HotLoadTimeoutError)
+    assert "cancelled" in str(raised.value.__cause__)
+    assert chunks_sent == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_retry_pause_honours_overall_timeout_above_request_timeout(
+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sync_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    async def async_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", sync_sleep)
+    monkeypatch.setattr("baseten.bdn.hotload._client.asyncio.sleep", async_sleep)
+
+    busy = Reply(503, {**UNAVAILABLE.body, "retry_after_sec": 10.0})
+    fake = FakeTransport([busy, Reply(202, COMMITTED)])
+
+    if asynchronous:
+        version = await async_client(fake, request_timeout_sec=2.0).commit(
+            WRITABLE_ID, tags=["epoch-5"], timeout_sec=30.0
+        )
+    else:
+        version = sync_client(fake, request_timeout_sec=2.0).commit(
+            WRITABLE_ID, tags=["epoch-5"], timeout_sec=30.0
+        )
+
+    assert version == VERSION
+    assert sleeps == [pytest.approx(10.0)]
+
+    # A hint exceeding the overall timeout still aborts immediately without sleeping.
+    sleeps.clear()
+    too_long = FakeTransport(
+        [Reply(503, {**UNAVAILABLE.body, "retry_after_sec": 60.0})]
+    )
+    with pytest.raises(HotLoadAPIError) as raised:
+        if asynchronous:
+            await async_client(too_long, request_timeout_sec=2.0).commit(
+                WRITABLE_ID, tags=["epoch-5"], timeout_sec=30.0
+            )
+        else:
+            sync_client(too_long, request_timeout_sec=2.0).commit(
+                WRITABLE_ID, tags=["epoch-5"], timeout_sec=30.0
+            )
+    assert raised.value.code == "UNAVAILABLE"
+    assert sleeps == []

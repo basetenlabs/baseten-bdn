@@ -497,6 +497,7 @@ class HotLoadClient:
         *,
         deadline: float | None = None,
         max_retries: int | None = None,
+        cancel: _Cancel | None = None,
     ) -> list[VolumeAttachment]:
         body = self._request(
             "GET",
@@ -504,6 +505,7 @@ class HotLoadClient:
             timeout_sec=_LOOKUP_TIMEOUT_SEC,
             max_retries=max_retries,
             deadline=deadline,
+            cancel=cancel,
         )
         return _parse(_AttachmentList, body).volumes
 
@@ -526,10 +528,15 @@ class HotLoadClient:
         attachment_id: str,
         *,
         deadline: float | None = None,
+        stop_on_codes: frozenset[str] = frozenset(),
         cancel: _Cancel | None = None,
     ) -> None:
         self._request(
-            "DELETE", _volume_path(attachment_id), deadline=deadline, cancel=cancel
+            "DELETE",
+            _volume_path(attachment_id),
+            deadline=deadline,
+            stop_on_codes=stop_on_codes,
+            cancel=cancel,
         )
 
     def healthy(self) -> bool:
@@ -588,6 +595,8 @@ class HotLoadClient:
             version = _commit_outcome(attachment_id, write, tags)
             if version is not None:
                 return version
+            if _is_cancelled(cancel):
+                raise _commit_cancelled(attachment_id, key)
             _check_commit_deadline(attachment_id, key, deadline, failure)
             sleep_sec = min(poll_interval_sec, max(deadline - time.monotonic(), 0.0))
             if _sleep_or_cancel(sleep_sec, cancel):
@@ -622,7 +631,9 @@ class HotLoadClient:
                 )
             attempt += 1
             pause = self._options.retry_interval_sec
-            timeout = _attempt_timeout(self._options, timeout_sec, deadline)
+            timeout = _attempt_timeout(
+                self._options, timeout_sec, deadline if check_deadline else None
+            )
             try:
                 response = _send_bounded(
                     self._http_client,
@@ -632,6 +643,7 @@ class HotLoadClient:
                     headers=headers,
                     timeout=timeout,
                     deadline=deadline if check_deadline else None,
+                    cancel=cancel,
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
@@ -645,7 +657,9 @@ class HotLoadClient:
                     ) from error
             except HotLoadAPIError as error:
                 waiting = _waits_out(error, deadline)
-                pause = _retry_pause(self._options, error, timeout_sec, waiting)
+                pause = _retry_pause(
+                    self._options, error, timeout_sec, deadline, waiting
+                )
                 if (
                     not error.retryable
                     or error.code in stop_on_codes
@@ -883,7 +897,9 @@ class AsyncHotLoadClient:
                 )
             attempt += 1
             pause = self._options.retry_interval_sec
-            timeout = _attempt_timeout(self._options, timeout_sec, deadline)
+            timeout = _attempt_timeout(
+                self._options, timeout_sec, deadline if check_deadline else None
+            )
             try:
                 response = await _async_send_bounded(
                     self._http_client,
@@ -906,7 +922,9 @@ class AsyncHotLoadClient:
                     ) from error
             except HotLoadAPIError as error:
                 waiting = _waits_out(error, deadline)
-                pause = _retry_pause(self._options, error, timeout_sec, waiting)
+                pause = _retry_pause(
+                    self._options, error, timeout_sec, deadline, waiting
+                )
                 if not error.retryable or _out_of_time(deadline, pause):
                     raise
                 if waiting:
@@ -988,17 +1006,22 @@ def _send_bounded(
     headers: Mapping[str, str] | None,
     timeout: httpx.Timeout,
     deadline: float | None,
+    cancel: _Cancel | None = None,
 ) -> httpx.Response:
-    if deadline is None:
+    if deadline is None and cancel is None:
         return http_client.request(
             method, path, json=json, headers=headers, timeout=timeout
         )
     with http_client.stream(
         method, path, json=json, headers=headers, timeout=timeout
     ) as response:
+        if _is_cancelled(cancel):
+            raise HotLoadTimeoutError(f"Hot Load {method} {path} was cancelled.")
         chunks: list[bytes] = []
         for chunk in response.iter_bytes():
-            if time.monotonic() > deadline:
+            if _is_cancelled(cancel):
+                raise HotLoadTimeoutError(f"Hot Load {method} {path} was cancelled.")
+            if deadline is not None and time.monotonic() > deadline:
                 raise httpx.ReadTimeout(
                     f"response body exceeded deadline on {method} {path}"
                 )
@@ -1300,16 +1323,20 @@ def _retry_pause(
     options: HotLoadClientOptions,
     error: HotLoadAPIError,
     timeout_sec: float | None,
+    deadline: float | None,
     waiting: bool,
 ) -> float:
     # The daemon's wait, capped so a long or mistaken hint cannot stall a
-    # call for longer than one of its own attempts may take.
+    # call for longer than one of its own attempts may take; when a call has
+    # an overall deadline, _out_of_time enforces that bound instead.
     wait = max(options.retry_interval_sec, error.retry_after_sec or 0.0)
     if waiting:
         wait = max(wait, _IN_FLIGHT_POLL_INTERVAL_SEC)
-    return min(
-        wait, options.request_timeout_sec if timeout_sec is None else timeout_sec
-    )
+    if timeout_sec is not None:
+        return min(wait, timeout_sec)
+    if deadline is not None:
+        return wait
+    return min(wait, options.request_timeout_sec)
 
 
 def _waits_out(error: HotLoadAPIError, deadline: float | None) -> bool:

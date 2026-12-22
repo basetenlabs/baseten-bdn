@@ -42,7 +42,15 @@ from baseten.bdn.hotload._models import (
 
 logger = logging.getLogger(__name__)
 
-_WRITE_REFUSAL_CODES = frozenset({"PERMISSION_DENIED", "FORBIDDEN", "CLAIM_HELD"})
+_WRITE_REFUSAL_CODES = frozenset(
+    {
+        "PERMISSION_DENIED",
+        "FORBIDDEN",
+        "CLAIM_HELD",
+        "AGENT_PREDATES_COMMIT_GUARD",
+    }
+)
+_DETACH_RETRY_CODES = frozenset({"COMMIT_IN_FLIGHT", "DISCARD_INCOMPLETE"})
 _COMMIT_IN_FLIGHT_POLL_SEC = 1.0
 _MIN_DETACH_RETRY_SEC = 0.1
 _DEFAULT_CLOSE_TIMEOUT_SEC = 10.0
@@ -129,6 +137,7 @@ class SharedVolume:
         recovery_ttl_sec: int | None = None,
         durability: Literal["fsync", "commit"] | None = None,
         write_buffer_bytes: int | None = None,
+        cancel: threading.Event | Callable[[], bool] | None = None,
     ) -> SharedVolume: ...
 
     @overload
@@ -150,6 +159,7 @@ class SharedVolume:
         recovery_ttl_sec: int | None = None,
         durability: Literal["fsync", "commit"] | None = None,
         write_buffer_bytes: int | None = None,
+        cancel: threading.Event | Callable[[], bool] | None = None,
     ) -> SharedVolume | None: ...
 
     @classmethod
@@ -170,18 +180,21 @@ class SharedVolume:
         recovery_ttl_sec: int | None = None,
         durability: Literal["fsync", "commit"] | None = None,
         write_buffer_bytes: int | None = None,
+        cancel: threading.Event | Callable[[], bool] | None = None,
     ) -> SharedVolume | None:
         """Attach *source* at *target* for shared read/write use.
 
         Falls back to read-only (setting :attr:`fallback_reason`) on HTTP 403,
-        ``PERMISSION_DENIED``, ``FORBIDDEN``, or ``CLAIM_HELD`` (without
-        retrying ``CLAIM_HELD``), and adopts a matching ``READY`` attachment on
-        attach timeout within *timeout_sec*. On ``TARGET_IN_USE``, never
-        detaches another source or mode: a writable open reuses and takes
-        ownership of this pod's matching ``READY`` writable mount, while a
-        found unfiltered read-only mount (reused or re-pinned) and any mount
-        reused by a read-only open or fallback are not owned (a read attach
-        moved in place by the daemon is owned).
+        ``PERMISSION_DENIED``, ``FORBIDDEN``, ``CLAIM_HELD``, or
+        ``AGENT_PREDATES_COMMIT_GUARD`` (without retrying those codes), and
+        adopts a matching ``READY`` attachment on attach timeout within
+        *timeout_sec*. On ``TARGET_IN_USE``, never detaches another source or
+        mode: a matching ``FAILED`` attachment is detached and retried once, a
+        writable open detaches a leftover matching ``READY`` writable mount and
+        re-attaches cleanly once, while a found unfiltered read-only mount
+        (reused or re-pinned) and any mount reused by a read-only open or
+        fallback are not owned (a direct read attach moved in place by the
+        daemon is owned).
 
         Args:
             client: Synchronous Hot Load client used for attach, commit, and
@@ -222,6 +235,8 @@ class SharedVolume:
                 ``"commit"``). Ignored when *writable* is ``False``.
             write_buffer_bytes: Unsealed write buffer bound in bytes. Ignored
                 when *writable* is ``False``.
+            cancel: Optional :class:`threading.Event` or zero-arg predicate
+                returning ``True`` to abort opening early.
 
         Returns:
             A :class:`SharedVolume`, or ``None`` when *fail_open* is ``True``
@@ -250,6 +265,7 @@ class SharedVolume:
                 writable,
                 write_kwargs,
                 deadline,
+                cancel=cancel,
                 stacklevel=4,
             )
         except HotLoadError as err:
@@ -392,7 +408,7 @@ class SharedVolume:
                             cancel=cancel,
                         )
                 finally:
-                    self._cleanup_if_closed(poll_interval_sec)
+                    self._cleanup_if_closed(poll_interval_sec, cancel=cancel)
         except HotLoadError as err:
             if not open_fail:
                 raise
@@ -482,7 +498,12 @@ class SharedVolume:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def _cleanup_if_closed(self, poll_interval_sec: float | None) -> None:
+    def _cleanup_if_closed(
+        self,
+        poll_interval_sec: float | None,
+        *,
+        cancel: _Cancel | None = None,
+    ) -> None:
         try:
             with self._lock:
                 if not (self._closed and not self._detached and self._owns_attachment):
@@ -494,6 +515,7 @@ class SharedVolume:
                 self._target,
                 time.monotonic() + _CLEANUP_TIMEOUT_SEC,
                 poll_interval_sec=poll_interval_sec,
+                cancel=cancel,
                 on_error=self._on_error,
             ):
                 with self._lock:
@@ -537,6 +559,7 @@ class SharedVolume:
                 AttachmentMode.WRITABLE,
                 deadline,
                 self._write_kwargs,
+                stop_on_codes=_WRITE_REFUSAL_CODES,
                 cancel=cancel,
             )
         except HotLoadError:
@@ -603,11 +626,13 @@ def _open_attachment(
     write_kwargs: dict[str, Any],
     deadline: float,
     *,
+    cancel: _Cancel | None = None,
     stacklevel: int = 4,
 ) -> tuple[VolumeAttachment, bool, str | None, bool]:
     mode = AttachmentMode.WRITABLE if writable else AttachmentMode.READ
     reason: str | None = None
     prior_err: HotLoadError | None = None
+    retried_in_use = False
     while True:
         try:
             extra = write_kwargs if mode is AttachmentMode.WRITABLE else {}
@@ -622,6 +647,7 @@ def _open_attachment(
                 deadline,
                 extra,
                 stop_on_codes=stop_on,
+                cancel=cancel,
                 stacklevel=stacklevel + 1,
             )
             return att, mode is AttachmentMode.WRITABLE, reason, True
@@ -639,15 +665,77 @@ def _open_attachment(
                         reason,
                     )
                     mode = AttachmentMode.READ
+                    try:
+                        atts = client._list_attachments(
+                            deadline=deadline, cancel=cancel
+                        )
+                    except HotLoadError as list_err:
+                        raise list_err from prior_err
+                    if (
+                        held := next((a for a in atts if a.target == target), None)
+                    ) is not None:
+                        if (
+                            existing := _matching_ready(atts, target, source)
+                        ) is not None and (
+                            existing.mode is AttachmentMode.WRITABLE
+                            or not (existing.include or existing.exclude)
+                        ):
+                            return existing, False, reason, False
+                        if (
+                            held.state is AttachmentState.FAILED
+                            and (failed := _matching_failed(atts, target, source))
+                            is not None
+                            and not retried_in_use
+                        ):
+                            retried_in_use = True
+                            logger.warning(
+                                "target %r holds FAILED attachment %s of %s; detaching and retrying",
+                                target,
+                                failed.id,
+                                source,
+                            )
+                            try:
+                                _detach_with_retry(
+                                    client, failed.id, deadline, cancel=cancel
+                                )
+                            except HotLoadError as detach_err:
+                                raise detach_err from prior_err
+                            continue
+                        raise HotLoadAPIError(
+                            409,
+                            "TARGET_IN_USE",
+                            f"Hot Load target {target!r} is already in use",
+                            False,
+                        ) from prior_err
                     continue
-                if err.code == "TARGET_IN_USE":
-                    existing = _matching_ready(
-                        client._list_attachments(deadline=deadline), target, source
-                    )
+                if err.code == "TARGET_IN_USE" and not retried_in_use:
+                    atts = client._list_attachments(deadline=deadline, cancel=cancel)
+                    if (failed := _matching_failed(atts, target, source)) is not None:
+                        retried_in_use = True
+                        logger.warning(
+                            "target %r holds FAILED attachment %s of %s; detaching and retrying",
+                            target,
+                            failed.id,
+                            source,
+                        )
+                        _detach_with_retry(client, failed.id, deadline, cancel=cancel)
+                        continue
+                    existing = _matching_ready(atts, target, source)
                     if existing is not None:
                         if existing.mode is AttachmentMode.WRITABLE:
-                            is_rw = mode is AttachmentMode.WRITABLE
-                            return existing, is_rw, reason, is_rw
+                            if mode is AttachmentMode.READ:
+                                return existing, False, reason, False
+                            retried_in_use = True
+                            logger.warning(
+                                "target %r holds leftover writable attachment %s of %s; detaching and re-attaching",
+                                target,
+                                existing.id,
+                                source,
+                            )
+                            _detach_with_retry(
+                                client, existing.id, deadline, cancel=cancel
+                            )
+                            continue
                         if not (existing.include or existing.exclude):
                             if mode is AttachmentMode.READ:
                                 return existing, False, reason, False
@@ -668,6 +756,7 @@ def _open_attachment(
                                 policy,
                                 allow_adopt=False,
                                 cleanup_failed=False,
+                                cancel=cancel,
                                 stacklevel=stacklevel + 1,
                             )
                             return repinned, False, reason, False
@@ -716,13 +805,17 @@ def _attach_or_adopt(
         if cleanup_failed:
             cleanup_deadline = min(deadline, time.monotonic() + _CLEANUP_TIMEOUT_SEC)
             if time.monotonic() < cleanup_deadline:
-                _best_effort_detach(client, err.attachment.id, target, cleanup_deadline)
+                _best_effort_detach(
+                    client, err.attachment.id, target, cleanup_deadline, cancel=cancel
+                )
         raise
     except HotLoadTimeoutError:
         if not allow_adopt or _is_cancelled(cancel) or time.monotonic() >= deadline:
             raise
         try:
-            atts = client._list_attachments(deadline=deadline, max_retries=0)
+            atts = client._list_attachments(
+                deadline=deadline, max_retries=0, cancel=cancel
+            )
         except HotLoadError:
             atts = ()
         if (adopted := _matching_ready(atts, target, source, mode=mode)) is not None:
@@ -752,6 +845,23 @@ def _matching_ready(
     return att
 
 
+def _matching_failed(
+    attachments: Sequence[VolumeAttachment],
+    target: str,
+    source: str,
+) -> VolumeAttachment | None:
+    att = next((a for a in attachments if a.target == target), None)
+    if (
+        att is None
+        or att.state is not AttachmentState.FAILED
+        or _canonical_source(att.source) != _canonical_source(source)
+        or att.include
+        or att.exclude
+    ):
+        return None
+    return att
+
+
 def _detach_with_retry(
     client: HotLoadClient,
     attachment_id: str,
@@ -764,12 +874,17 @@ def _detach_with_retry(
         if _is_cancelled(cancel):
             raise HotLoadTimeoutError(f"detach of {attachment_id} was cancelled")
         try:
-            client._detach(attachment_id, deadline=deadline, cancel=cancel)
+            client._detach(
+                attachment_id,
+                deadline=deadline,
+                stop_on_codes=_DETACH_RETRY_CODES,
+                cancel=cancel,
+            )
             return
         except HotLoadAPIError as err:
             if err.code == "NOT_FOUND" or err.status_code == 404:
                 return
-            if err.code != "COMMIT_IN_FLIGHT":
+            if err.code not in _DETACH_RETRY_CODES:
                 raise
             if err.retry_after_sec is not None:
                 pause = max(
