@@ -359,6 +359,21 @@ async def test_serving_after_the_ready_deadline_refuses_a_later_capture(
 
 
 @unix_only
+async def test_serving_after_the_ready_deadline_does_not_wait_for_a_pause_after_ready(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A supervisor that gave up before ready was answered never sends a pause.
+    monkeypatch.setenv("SNAPSHOT_READY_TIMEOUT_SECS", "0")
+    async with snapshot.AsyncHookServer(pause=noop, resume=noop) as hooks:
+        assert (await ready(socket_path))[0] == 204
+        await asyncio.wait_for(hooks.serving(), 5)
+        status, body = await post(socket_path, "/v1/snapshot/pause")
+
+    assert status == 500
+    assert b"pause after resume" in body
+
+
+@unix_only
 async def test_serving_past_the_ready_deadline_waits_for_a_capture_under_way(
     socket_path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

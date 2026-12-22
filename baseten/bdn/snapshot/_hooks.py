@@ -320,7 +320,6 @@ class _Hooks:
         self._lock = asyncio.Lock()
         # Set once the container serves, or a hook failed.
         self._settled = asyncio.Event()
-        self._ready_answered = False
         self._capture_closed = False
         self._capture_allowed = asyncio.Event()
         if not hold_capture:
@@ -341,7 +340,6 @@ class _Hooks:
             raise SnapshotError(
                 "the ready deadline passed, so the container serves without a capture"
             )
-        self._ready_answered = True
 
     async def pause(self) -> None:
         async with self._lock:
@@ -379,8 +377,9 @@ class _Hooks:
             )
         except TimeoutError:
             async with self._lock:
-                # Once ready was answered, a pause or a resume follows.
-                if self._state == self.READY and not self._ready_answered:
+                # A pause under way holds the lock, and one that comes later is
+                # refused: a supervisor that answered ready late may never send it.
+                if self._state == self.READY:
                     logger.warning(
                         "no capture began by the ready deadline; serving without one"
                     )
