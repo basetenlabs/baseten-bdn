@@ -26,6 +26,9 @@ SOCKET_ENV = "SNAPSHOT_SERVER_SOCKET"
 # The supervisor's bound on one pause, which it reads from the same variable.
 HOOK_TIMEOUT_ENV = "SNAPSHOT_HOOK_TIMEOUT_SECS"
 DEFAULT_HOOK_TIMEOUT_SEC = 60
+# The supervisor's bound on ready, which it reads from the same variable.
+READY_TIMEOUT_ENV = "SNAPSHOT_READY_TIMEOUT_SECS"
+DEFAULT_READY_TIMEOUT_SEC = 600
 
 _pause_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "baseten_bdn_snapshot_pause_deadline", default=None
@@ -70,7 +73,8 @@ class AsyncHookServer:
     capture another replica took never pauses, and its resume is skipped.
 
     The capture waits until the model's health check passes. With
-    ``hold_capture=True`` it also waits for :meth:`ready_for_capture`.
+    ``hold_capture=True`` it also waits for :meth:`ready_for_capture`. A model
+    that must not take requests before the capture waits for :meth:`serving`.
 
     Baseten bounds each step. The capture waits up to 10 minutes from the
     container's start; after that it is skipped and the model keeps serving.
@@ -102,6 +106,7 @@ class AsyncHookServer:
         )
         self._hold_capture = hold_capture
         self._started = False
+        self._serving_deadline: float | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._listener: Listener | None = None
         self._pid: int | None = None
@@ -138,6 +143,30 @@ class AsyncHookServer:
         else:
             self._loop.call_soon_threadsafe(self._hooks.allow_capture)
 
+    async def serving(self) -> None:
+        """Returns once this container may take requests.
+
+        For a model that must not serve before the capture, such as one that
+        joins a router's pool: make the server with ``hold_capture=True`` and
+        start it before loading, call :meth:`ready_for_capture` once loaded,
+        and join the pool when this returns. That is right away where the
+        hooks are not served, and otherwise once Baseten resumes the
+        container: after ``resume`` ran, in the captured container and in
+        each one restored from it, or without a pause when another replica
+        takes the capture. If the capture has not begun by the ready deadline
+        (``SNAPSHOT_READY_TIMEOUT_SECS``, 600 seconds by default, counted here
+        from :meth:`start`), Baseten no longer calls the hooks, so this
+        returns then and refuses any later capture: a container that serves
+        is never captured.
+
+        Raises:
+            SnapshotError: The server was not started, or a hook failed.
+        """
+        if not self._started:
+            raise SnapshotError("serving() is called before start()")
+        if self._serving_deadline is not None:
+            await self._hooks.serving(self._serving_deadline)
+
     async def close(self) -> None:
         """Stops serving and removes the hook socket. Calling it again, or in a
         process forked after :meth:`start`, changes nothing."""
@@ -160,6 +189,9 @@ class AsyncHookServer:
     async def _listen(self, socket_path: str) -> None:
         self._loop = asyncio.get_running_loop()
         self._pid = os.getpid()
+        self._serving_deadline = time.monotonic() + _timeout_sec_from_env(
+            READY_TIMEOUT_ENV, DEFAULT_READY_TIMEOUT_SEC
+        )
         self._listener = await listen(socket_path, self._hooks.routes())
         logger.info("serving the snapshot hooks on %s", self._listener.socket_path)
 
@@ -286,6 +318,10 @@ class _Hooks:
         self._state = self.READY
         self._failed: str | None = None
         self._lock = asyncio.Lock()
+        # Set once the container serves, or a hook failed.
+        self._settled = asyncio.Event()
+        self._ready_answered = False
+        self._capture_closed = False
         self._capture_allowed = asyncio.Event()
         if not hold_capture:
             self._capture_allowed.set()
@@ -301,6 +337,11 @@ class _Hooks:
         await self._capture_allowed.wait()
         if self._startup_target is not None:
             await wait_until_healthy(self._startup_target)
+        if self._capture_closed:
+            raise SnapshotError(
+                "the ready deadline passed, so the container serves without a capture"
+            )
+        self._ready_answered = True
 
     async def pause(self) -> None:
         async with self._lock:
@@ -309,7 +350,10 @@ class _Hooks:
                 return
             if self._state == self.SERVING:
                 raise SnapshotError("pause after resume: a container is captured once")
-            token = _pause_deadline.set(time.monotonic() + _hook_timeout_sec())
+            token = _pause_deadline.set(
+                time.monotonic()
+                + _timeout_sec_from_env(HOOK_TIMEOUT_ENV, DEFAULT_HOOK_TIMEOUT_SEC)
+            )
             try:
                 await self._run("pause", self._pause)
             finally:
@@ -323,10 +367,31 @@ class _Hooks:
                 return
             if self._state == self.READY:
                 # Another replica took the capture, so this one never paused.
-                self._state = self.SERVING
+                self._serve()
                 return
             await self._run("resume", self._resume)
-            self._state = self.SERVING
+            self._serve()
+
+    async def serving(self, deadline: float) -> None:
+        try:
+            await asyncio.wait_for(
+                self._settled.wait(), max(0.0, deadline - time.monotonic())
+            )
+        except TimeoutError:
+            async with self._lock:
+                # Once ready was answered, a pause or a resume follows.
+                if self._state == self.READY and not self._ready_answered:
+                    logger.warning(
+                        "no capture began by the ready deadline; serving without one"
+                    )
+                    self._capture_closed = True
+                    self._serve()
+            await self._settled.wait()
+        self._check_not_failed()
+
+    def _serve(self) -> None:
+        self._state = self.SERVING
+        self._settled.set()
 
     def _check_not_failed(self) -> None:
         if self._failed is not None:
@@ -337,16 +402,17 @@ class _Hooks:
             await run_phase(name, hook())
         except Exception as error:
             self._failed = f"{name} raised {error!r}"
+            self._settled.set()
             raise
 
 
-def _hook_timeout_sec() -> int:
+def _timeout_sec_from_env(name: str, default: int) -> int:
     """The supervisor refuses to start on a value that is not a number, so
-    such a value never reaches a pause; the default stands in for it."""
+    such a value never reaches a hook; the default stands in for it."""
     try:
-        return int(os.environ.get(HOOK_TIMEOUT_ENV, DEFAULT_HOOK_TIMEOUT_SEC))
+        return int(os.environ.get(name, default))
     except ValueError:
-        return DEFAULT_HOOK_TIMEOUT_SEC
+        return default
 
 
 def _socket_path_from_env() -> str | None:
