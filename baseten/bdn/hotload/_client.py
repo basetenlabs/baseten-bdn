@@ -92,6 +92,8 @@ _DELAY_SECONDS = re.compile(r"[0-9]+")
 # How often a commit wait reads the mount's write status. Each read is a
 # GET the daemon answers from the mount's control socket.
 _COMMIT_POLL_INTERVAL_SEC = 1.0
+# Small grace for the final post-deadline commit poll, capped by request_timeout_sec.
+_FINAL_COMMIT_POLL_GRACE_SEC = 1.0
 # Daemon ids are `vol_` followed by a ULID; anything else never names an
 # attachment, and `.`/`?`/`#` would be reinterpreted by URL parsing.
 _ATTACHMENT_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -431,7 +433,10 @@ class HotLoadClient:
             poll_interval_sec: Pause between status polls while waiting for
                 the commit to settle. Clamped to the remaining deadline.
             cancel: Optional :class:`threading.Event` or zero-arg predicate
-                returning ``True`` to abort waiting early.
+                returning ``True`` to abort waiting early. Checked between
+                reads and after response headers arrive, so it cannot interrupt
+                a request still waiting for headers (bounded by the request
+                timeout).
 
         Raises:
             HotLoadCommitError: The mount reported the commit ``FAILED``, the
@@ -580,14 +585,18 @@ class HotLoadClient:
                 raise _commit_cancelled(attachment_id, key)
             write: WriteStatus | None = None
             failure: HotLoadError | None = None
-            final = time.monotonic() >= deadline
+            now = time.monotonic()
+            final = now >= deadline
+            poll_deadline = (
+                now + _final_commit_poll_grace(self._options) if final else deadline
+            )
             try:
                 body = self._request(
                     "GET",
                     _volume_path(attachment_id),
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
-                    deadline=deadline,
-                    check_deadline=not final,
+                    max_retries=0 if final else None,
+                    deadline=poll_deadline,
                     cancel=cancel,
                 )
                 write = _polled_write(_parse(VolumeAttachment, body), key)
@@ -614,7 +623,6 @@ class HotLoadClient:
         max_retries: int | None = None,
         idempotent: bool = False,
         deadline: float | None = None,
-        check_deadline: bool = True,
         stop_on_codes: frozenset[str] = frozenset(),
         cancel: _Cancel | None = None,
     ) -> bytes:
@@ -626,15 +634,13 @@ class HotLoadClient:
                 raise HotLoadTimeoutError(
                     f"Hot Load {method} through {self._options.socket_path} was cancelled."
                 )
-            if check_deadline and deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise HotLoadTimeoutError(
                     f"Hot Load {method} through {self._options.socket_path} ran out of time."
                 )
             attempt += 1
             pause = self._options.retry_interval_sec
-            timeout = _attempt_timeout(
-                self._options, timeout_sec, deadline if check_deadline else None
-            )
+            timeout = _attempt_timeout(self._options, timeout_sec, deadline)
             try:
                 response = _send_bounded(
                     self._http_client,
@@ -643,11 +649,15 @@ class HotLoadClient:
                     json=json,
                     headers=headers,
                     timeout=timeout,
-                    deadline=deadline if check_deadline else None,
+                    deadline=deadline,
                     cancel=cancel,
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
+                if isinstance(error, httpx.TimeoutException) and _is_cancelled(cancel):
+                    raise HotLoadTimeoutError(
+                        f"Hot Load {method} through {self._options.socket_path} was cancelled."
+                    ) from None
                 if (
                     attempt == attempts
                     or not _retry_http_error(error, method, idempotent)
@@ -856,14 +866,18 @@ class AsyncHotLoadClient:
         while True:
             write: WriteStatus | None = None
             failure: HotLoadError | None = None
-            final = time.monotonic() >= deadline
+            now = time.monotonic()
+            final = now >= deadline
+            poll_deadline = (
+                now + _final_commit_poll_grace(self._options) if final else deadline
+            )
             try:
                 body = await self._request(
                     "GET",
                     _volume_path(attachment_id),
                     timeout_sec=_LOOKUP_TIMEOUT_SEC,
-                    deadline=deadline,
-                    check_deadline=not final,
+                    max_retries=0 if final else None,
+                    deadline=poll_deadline,
                 )
                 write = _polled_write(_parse(VolumeAttachment, body), key)
             except HotLoadError as error:
@@ -886,21 +900,18 @@ class AsyncHotLoadClient:
         max_retries: int | None = None,
         idempotent: bool = False,
         deadline: float | None = None,
-        check_deadline: bool = True,
     ) -> bytes:
         attempts = _attempts(self._options, max_retries)
         attempt = 0
         in_flight: HotLoadAPIError | None = None
         while True:
-            if check_deadline and deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise HotLoadTimeoutError(
                     f"Hot Load {method} through {self._options.socket_path} ran out of time."
                 )
             attempt += 1
             pause = self._options.retry_interval_sec
-            timeout = _attempt_timeout(
-                self._options, timeout_sec, deadline if check_deadline else None
-            )
+            timeout = _attempt_timeout(self._options, timeout_sec, deadline)
             try:
                 response = await _async_send_bounded(
                     self._http_client,
@@ -909,7 +920,7 @@ class AsyncHotLoadClient:
                     json=json,
                     headers=headers,
                     timeout=timeout,
-                    deadline=deadline if check_deadline else None,
+                    deadline=deadline,
                 )
                 return _classify_response(response)
             except httpx.HTTPError as error:
@@ -998,6 +1009,10 @@ def _rebuilt_response(response: httpx.Response, content: bytes) -> httpx.Respons
     )
 
 
+def _final_commit_poll_grace(options: HotLoadClientOptions) -> float:
+    return min(_FINAL_COMMIT_POLL_GRACE_SEC, options.request_timeout_sec)
+
+
 @contextlib.contextmanager
 def _bound_network_read(
     response: httpx.Response,
@@ -1038,13 +1053,13 @@ def _bound_network_read(
             try:
                 return orig_read(max_bytes, timeout=step)
             except Exception as err:
-                if (
-                    type(err).__name__ == "ReadTimeout"
-                    and cancel is not None
-                    and not _is_cancelled(cancel)
-                    and (end is None or time.monotonic() < end)
-                ):
-                    continue
+                if type(err).__name__ == "ReadTimeout" and cancel is not None:
+                    if _is_cancelled(cancel):
+                        raise HotLoadTimeoutError(
+                            f"Hot Load {method} {path} was cancelled."
+                        ) from None
+                    if end is None or time.monotonic() < end:
+                        continue
                 raise
 
     had_read = "read" in stream.__dict__

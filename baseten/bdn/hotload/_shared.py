@@ -36,6 +36,7 @@ from baseten.bdn.hotload._models import (
     HotLoadAPIError,
     HotLoadAttachError,
     HotLoadCommitError,
+    HotLoadConnectionError,
     HotLoadError,
     HotLoadTimeoutError,
     VolumeAttachment,
@@ -245,7 +246,10 @@ class SharedVolume:
             write_buffer_bytes: Unsealed write buffer bound in bytes. Ignored
                 when *writable* is ``False``.
             cancel: Optional :class:`threading.Event` or zero-arg predicate
-                returning ``True`` to abort opening early.
+                returning ``True`` to abort opening early. Checked between
+                reads and after response headers arrive, so it cannot interrupt
+                a request still waiting for headers (bounded by the request
+                timeout).
 
         Returns:
             A :class:`SharedVolume`, or ``None`` when *fail_open* is ``True``
@@ -349,7 +353,10 @@ class SharedVolume:
                 the commit to settle and between ``COMMIT_IN_FLIGHT`` detach
                 retries during recovery or cleanup.
             cancel: Optional :class:`threading.Event` or zero-arg predicate
-                returning ``True`` to abort waiting early.
+                returning ``True`` to abort waiting early. Checked between
+                reads and after response headers arrive, so it cannot interrupt
+                a request still waiting for headers (bounded by the request
+                timeout).
 
         Returns:
             The :class:`CommittedVersion`, or ``None`` when read-only, when
@@ -452,7 +459,10 @@ class SharedVolume:
             poll_interval_sec: Pause between ``COMMIT_IN_FLIGHT`` detach
                 retries when the daemon does not specify ``retry_after_sec``.
             cancel: Optional :class:`threading.Event` or zero-arg predicate
-                returning ``True`` to abort waiting early.
+                returning ``True`` to abort waiting early. Checked between
+                reads and after response headers arrive, so it cannot interrupt
+                a request still waiting for headers (bounded by the request
+                timeout).
 
         Raises:
             ValueError: Invalid *timeout_sec* or *poll_interval_sec*.
@@ -621,14 +631,18 @@ class SharedVolume:
                 AttachmentMode.WRITABLE,
                 deadline,
                 self._write_kwargs,
+                cleanup_failed=False,
                 stop_on_codes=_WRITE_REFUSAL_CODES,
                 cancel=cancel,
                 on_error=self._on_error,
             )
         except HotLoadError as err:
             leaked: VolumeAttachment | None = None
-            if isinstance(err, HotLoadTimeoutError):
-                cleanup_deadline = time.monotonic() + _CLEANUP_TIMEOUT_SEC
+            candidate: VolumeAttachment | None = None
+            cleanup_deadline = time.monotonic() + _CLEANUP_TIMEOUT_SEC
+            if isinstance(err, HotLoadAttachError):
+                candidate = err.attachment
+            elif isinstance(err, (HotLoadTimeoutError, HotLoadConnectionError)):
                 try:
                     atts = self._client._list_attachments(
                         deadline=cleanup_deadline, max_retries=0
@@ -637,20 +651,22 @@ class SharedVolume:
                     atts = ()
                 candidate = _matching_ready(
                     atts, self._target, self._source, mode=AttachmentMode.WRITABLE
-                ) or _matching_failed(atts, self._target, self._source)
-                if (
-                    candidate is not None
-                    and candidate.id != old_id
-                    and not _best_effort_detach(
-                        self._client,
-                        candidate.id,
-                        self._target,
-                        cleanup_deadline,
-                        poll_interval_sec=poll_interval_sec,
-                        on_error=self._on_error,
-                    )
-                ):
-                    leaked = candidate
+                ) or _matching_failed(
+                    atts, self._target, self._source, mode=AttachmentMode.WRITABLE
+                )
+            if (
+                candidate is not None
+                and candidate.id != old_id
+                and not _best_effort_detach(
+                    self._client,
+                    candidate.id,
+                    self._target,
+                    cleanup_deadline,
+                    poll_interval_sec=poll_interval_sec,
+                    on_error=self._on_error,
+                )
+            ):
+                leaked = candidate
             with self._lock:
                 self._closed = True
                 if leaked is not None:
@@ -778,7 +794,11 @@ def _open_attachment(
                             return existing, False, reason, False
                         if (
                             held.state is AttachmentState.FAILED
-                            and (failed := _matching_failed(atts, target, source))
+                            and (
+                                failed := _matching_failed(
+                                    atts, target, source, mode=mode
+                                )
+                            )
                             is not None
                             and not retried_in_use
                         ):
@@ -805,7 +825,9 @@ def _open_attachment(
                     continue
                 if err.code == "TARGET_IN_USE" and not retried_in_use:
                     atts = client._list_attachments(deadline=deadline, cancel=cancel)
-                    if (failed := _matching_failed(atts, target, source)) is not None:
+                    if (
+                        failed := _matching_failed(atts, target, source, mode=mode)
+                    ) is not None:
                         retried_in_use = True
                         logger.warning(
                             "target %r holds FAILED attachment %s of %s; detaching and retrying",
@@ -948,11 +970,14 @@ def _matching_failed(
     attachments: Sequence[VolumeAttachment],
     target: str,
     source: str,
+    *,
+    mode: AttachmentMode,
 ) -> VolumeAttachment | None:
     att = next((a for a in attachments if a.target == target), None)
     if (
         att is None
         or att.state is not AttachmentState.FAILED
+        or att.mode is not mode
         or _canonical_source(att.source) != _canonical_source(source)
         or att.include
         or att.exclude

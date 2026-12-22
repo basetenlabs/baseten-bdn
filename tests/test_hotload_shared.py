@@ -26,6 +26,7 @@ from baseten.bdn.hotload import (
     HotLoadAttachError,
     HotLoadClient,
     HotLoadCommitError,
+    HotLoadConnectionError,
     HotLoadError,
     HotLoadTimeoutError,
     SharedVolume,
@@ -2586,3 +2587,261 @@ def test_open_matches_digest_source_with_or_without_b3_prefix() -> None:
     assert volume is not None
     assert volume.attachment.id == READ_ID
     assert [req.method for req in fake.requests] == ["POST", "GET"]
+
+
+def test_open_target_in_use_does_not_detach_other_mode_or_filtered_failed_attachment() -> (
+    None
+):
+    failed_writable = {**WRITABLE_ATTACHMENT, "state": "FAILED"}
+    failed_read = {**READ_ATTACHMENT, "state": "FAILED"}
+    failed_filtered_read = {**FILTERED_READ_ATTACHMENT, "state": "FAILED"}
+
+    # Read-only open must never detach a FAILED writable attachment.
+    ro_vs_rw = FakeTransport(
+        [TARGET_IN_USE, Reply(200, {"volumes": [failed_writable]})]
+    )
+    with pytest.raises(HotLoadAPIError) as raised_ro:
+        SharedVolume.open(
+            sync_client(ro_vs_rw, max_retries=0),
+            SOURCE,
+            target="kernels",
+            writable=False,
+            fail_open=False,
+        )
+    assert raised_ro.value.code == "TARGET_IN_USE"
+    assert [req.method for req in ro_vs_rw.requests] == ["POST", "GET"]
+
+    # Writable open must never detach a FAILED read-only attachment.
+    rw_vs_ro = FakeTransport([TARGET_IN_USE, Reply(200, {"volumes": [failed_read]})])
+    with pytest.raises(HotLoadAPIError) as raised_rw:
+        SharedVolume.open(
+            sync_client(rw_vs_ro, max_retries=0),
+            SOURCE,
+            target="kernels",
+            writable=True,
+            fail_open=False,
+        )
+    assert raised_rw.value.code == "TARGET_IN_USE"
+    assert [req.method for req in rw_vs_ro.requests] == ["POST", "GET"]
+
+    # Read-only fallback after write refusal must never detach a FAILED writable attachment.
+    fallback_vs_rw = FakeTransport(
+        [FORBIDDEN, Reply(200, {"volumes": [failed_writable]})]
+    )
+    with pytest.raises(HotLoadAPIError) as raised_fb:
+        SharedVolume.open(
+            sync_client(fallback_vs_rw, max_retries=0),
+            SOURCE,
+            target="kernels",
+            writable=True,
+            fail_open=False,
+        )
+    assert raised_fb.value.code == "TARGET_IN_USE"
+    assert isinstance(raised_fb.value.__cause__, HotLoadAPIError)
+    assert raised_fb.value.__cause__.code == "PERMISSION_DENIED"
+    assert [req.method for req in fallback_vs_rw.requests] == ["POST", "GET"]
+
+    # Read-only open must never detach a filtered FAILED read attachment.
+    ro_vs_filtered = FakeTransport(
+        [TARGET_IN_USE, Reply(200, {"volumes": [failed_filtered_read]})]
+    )
+    with pytest.raises(HotLoadAPIError) as raised_flt:
+        SharedVolume.open(
+            sync_client(ro_vs_filtered, max_retries=0),
+            SOURCE,
+            target="kernels",
+            writable=False,
+            fail_open=False,
+        )
+    assert raised_flt.value.code == "TARGET_IN_USE"
+    assert [req.method for req in ro_vs_filtered.requests] == ["POST", "GET"]
+
+    # Same-mode unfiltered FAILED read attachment IS detached and retried.
+    ro_vs_same = FakeTransport(
+        [
+            TARGET_IN_USE,
+            Reply(200, {"volumes": [failed_read]}),
+            Reply(204),
+            Reply(202, READ_ATTACHMENT),
+        ]
+    )
+    vol = SharedVolume.open(
+        sync_client(ro_vs_same, max_retries=0),
+        SOURCE,
+        target="kernels",
+        writable=False,
+        fail_open=False,
+    )
+    assert vol is not None
+    assert vol.attachment.id == READ_ID
+    assert [req.method for req in ro_vs_same.requests] == [
+        "POST",
+        "GET",
+        "DELETE",
+        "POST",
+    ]
+
+
+def test_ref_moved_reattach_attach_error_and_connection_error_cleanup_and_track() -> (
+    None
+):
+    # 1. HotLoadAttachError where cleanup detach fails: tracked so close() detaches it.
+    failed_fresh = {**FRESH_WRITABLE_ATTACHMENT, "state": "FAILED"}
+    deletes_a: list[str] = []
+    posts_a = 0
+    fresh_delete_attempts = 0
+    errors_a: list[HotLoadError] = []
+
+    def handler_a(request: httpx.Request) -> httpx.Response:
+        nonlocal posts_a, fresh_delete_attempts
+        if request.method == "POST" and request.url.path == "/v1/hotload/volumes":
+            posts_a += 1
+            return httpx.Response(
+                202, json=WRITABLE_ATTACHMENT if posts_a == 1 else failed_fresh
+            )
+        if request.method == "POST" and request.url.path.endswith(":commit"):
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        if request.method == "DELETE":
+            deletes_a.append(request.url.path)
+            if request.url.path.endswith(WRITABLE_ID):
+                return httpx.Response(204)
+            fresh_delete_attempts += 1
+            if fresh_delete_attempts == 1:
+                return httpx.Response(
+                    500,
+                    json={"code": "INTERNAL", "message": "busy", "retryable": False},
+                )
+            return httpx.Response(204)
+        raise AssertionError(request)
+
+    c_a = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler_a), base_url="http://bdn.local"
+        ),
+        max_retries=0,
+    )
+    vol_a = SharedVolume.open(
+        c_a,
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=False,
+        on_error=errors_a.append,
+    )
+    with pytest.raises(HotLoadAttachError):
+        vol_a.commit(lambda _: True, timeout_sec=5.0)
+    assert len(errors_a) == 1
+    assert deletes_a == [
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+    ]
+    assert vol_a.attachment.id == FRESH_ID
+    vol_a.close()
+    vol_a.close()
+    assert deletes_a == [
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+    ]
+
+    # 2. HotLoadConnectionError after daemon created mount: cleaned up immediately.
+    mounted_b: dict[str, dict[str, Any]] = {}
+    deletes_b: list[str] = []
+    posts_b = 0
+
+    def handler_b(request: httpx.Request) -> httpx.Response:
+        nonlocal posts_b
+        if request.method == "POST" and request.url.path == "/v1/hotload/volumes":
+            posts_b += 1
+            if posts_b == 1:
+                mounted_b["kernels"] = WRITABLE_ATTACHMENT
+                return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+            mounted_b["kernels"] = FRESH_WRITABLE_ATTACHMENT
+            raise httpx.RemoteProtocolError("daemon closed socket after creating mount")
+        if request.method == "POST" and request.url.path.endswith(":commit"):
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        if request.method == "GET" and request.url.path == "/v1/hotload/volumes":
+            return httpx.Response(200, json={"volumes": list(mounted_b.values())})
+        if request.method == "DELETE":
+            deletes_b.append(request.url.path)
+            att_id = request.url.path.rsplit("/", 1)[-1]
+            if mounted_b.get("kernels", {}).get("id") == att_id:
+                mounted_b.pop("kernels", None)
+            return httpx.Response(204)
+        raise AssertionError(request)
+
+    c_b = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler_b), base_url="http://bdn.local"
+        ),
+        max_retries=0,
+    )
+    vol_b = SharedVolume.open(c_b, SOURCE, target="kernels", tag="v1", fail_open=False)
+    with pytest.raises(HotLoadConnectionError):
+        vol_b.commit(lambda _: True, timeout_sec=5.0)
+    assert "kernels" not in mounted_b
+    assert deletes_b == [
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+    ]
+    vol_b.close()
+    assert deletes_b == [
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+    ]
+
+    # 3. HotLoadConnectionError where cleanup detach fails: tracked so close() detaches it.
+    mounted_c: dict[str, dict[str, Any]] = {}
+    deletes_c: list[str] = []
+    posts_c = 0
+    fresh_del_c = 0
+
+    def handler_c(request: httpx.Request) -> httpx.Response:
+        nonlocal posts_c, fresh_del_c
+        if request.method == "POST" and request.url.path == "/v1/hotload/volumes":
+            posts_c += 1
+            if posts_c == 1:
+                mounted_c["kernels"] = WRITABLE_ATTACHMENT
+                return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+            mounted_c["kernels"] = FRESH_WRITABLE_ATTACHMENT
+            raise httpx.RemoteProtocolError("daemon closed socket after creating mount")
+        if request.method == "POST" and request.url.path.endswith(":commit"):
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        if request.method == "GET" and request.url.path == "/v1/hotload/volumes":
+            return httpx.Response(200, json={"volumes": list(mounted_c.values())})
+        if request.method == "DELETE":
+            deletes_c.append(request.url.path)
+            att_id = request.url.path.rsplit("/", 1)[-1]
+            if att_id == FRESH_ID:
+                fresh_del_c += 1
+                if fresh_del_c == 1:
+                    return httpx.Response(
+                        500,
+                        json={
+                            "code": "INTERNAL",
+                            "message": "busy",
+                            "retryable": False,
+                        },
+                    )
+            if mounted_c.get("kernels", {}).get("id") == att_id:
+                mounted_c.pop("kernels", None)
+            return httpx.Response(204)
+        raise AssertionError(request)
+
+    c_c = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler_c), base_url="http://bdn.local"
+        ),
+        max_retries=0,
+    )
+    vol_c = SharedVolume.open(c_c, SOURCE, target="kernels", tag="v1", fail_open=False)
+    with pytest.raises(HotLoadConnectionError):
+        vol_c.commit(lambda _: True, timeout_sec=5.0)
+    assert "kernels" in mounted_c
+    vol_c.close()
+    assert "kernels" not in mounted_c
+    assert deletes_c == [
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+    ]
