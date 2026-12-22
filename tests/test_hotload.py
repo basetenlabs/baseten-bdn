@@ -5,6 +5,7 @@ import gzip
 import http.server
 import json
 import pickle
+import socket
 import socketserver
 import sys
 import threading
@@ -2132,3 +2133,76 @@ async def test_retry_pause_honours_overall_timeout_above_request_timeout(
             )
     assert raised.value.code == "UNAVAILABLE"
     assert sleeps == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("scenario", ["late-headers", "drip-then-stall"])
+async def test_unix_socket_stalled_body_stays_within_deadline(
+    asynchronous: bool, scenario: str, tmp_path: Path
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets require POSIX")
+
+    sock_path = tmp_path / f"stalled_{scenario}.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(4)
+    stop = threading.Event()
+
+    def serve() -> None:
+        srv.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            with conn:
+                conn.recv(4096)
+                if scenario == "late-headers":
+                    if stop.wait(0.20):
+                        return
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 500\r\n\r\n"
+                    )
+                else:
+                    if stop.wait(0.04):
+                        return
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 500\r\n\r\n"
+                    )
+                    if stop.wait(0.16):
+                        return
+                    try:
+                        conn.sendall(b'{"id":')
+                    except OSError:
+                        return
+                stop.wait(2.0)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        start = time.monotonic()
+        if asynchronous:
+            async with AsyncHotLoadClient(
+                socket_path=sock_path, request_timeout_sec=0.30, max_retries=0
+            ) as client:
+                with pytest.raises(HotLoadTimeoutError):
+                    await client.attach(SOURCE, target="probe")
+        else:
+            with (
+                HotLoadClient(
+                    socket_path=sock_path, request_timeout_sec=0.30, max_retries=0
+                ) as sync,
+                pytest.raises(HotLoadTimeoutError),
+            ):
+                sync.attach(SOURCE, target="probe")
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.45, f"deadline overrun: {elapsed:.3f}s for 0.30s timeout"
+    finally:
+        stop.set()
+        srv.close()
+        thread.join(timeout=5.0)

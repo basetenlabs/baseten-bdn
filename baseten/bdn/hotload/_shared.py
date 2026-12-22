@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -48,9 +49,12 @@ _WRITE_REFUSAL_CODES = frozenset(
         "FORBIDDEN",
         "CLAIM_HELD",
         "AGENT_PREDATES_COMMIT_GUARD",
+        "SOURCE_UNSUPPORTED",
     }
 )
-_DETACH_RETRY_CODES = frozenset({"COMMIT_IN_FLIGHT", "DISCARD_INCOMPLETE"})
+_DETACH_RETRY_CODES = frozenset(
+    {"COMMIT_IN_FLIGHT", "DISCARD_INCOMPLETE", "UNAVAILABLE"}
+)
 _COMMIT_IN_FLIGHT_POLL_SEC = 1.0
 _MIN_DETACH_RETRY_SEC = 0.1
 _DEFAULT_CLOSE_TIMEOUT_SEC = 10.0
@@ -94,9 +98,14 @@ class SharedVolume:
         self._owns_attachment, self._write_kwargs = owns, write_kwargs
         self._on_error = on_error
         self._detached = self._closed = False
+        self._pid = os.getpid()
         self._lock = threading.Lock()
         self._commit_lock = threading.Lock()
         self._commit_owner: int | None = None
+        self._close_deadline: float | None = None
+        self._close_poll_interval: float | None = None
+        self._close_cancel: _Cancel | None = None
+        self._cleanup_attempted = False
 
     @property
     def path(self) -> Path:
@@ -185,10 +194,10 @@ class SharedVolume:
         """Attach *source* at *target* for shared read/write use.
 
         Falls back to read-only (setting :attr:`fallback_reason`) on HTTP 403,
-        ``PERMISSION_DENIED``, ``FORBIDDEN``, ``CLAIM_HELD``, or
-        ``AGENT_PREDATES_COMMIT_GUARD`` (without retrying those codes), and
-        adopts a matching ``READY`` attachment on attach timeout within
-        *timeout_sec*. On ``TARGET_IN_USE``, never detaches another source or
+        ``PERMISSION_DENIED``, ``FORBIDDEN``, ``CLAIM_HELD``,
+        ``AGENT_PREDATES_COMMIT_GUARD``, or ``SOURCE_UNSUPPORTED`` (without
+        retrying those codes), and adopts a matching ``READY`` attachment on
+        attach timeout within *timeout_sec*. On ``TARGET_IN_USE``, never detaches another source or
         mode: a matching ``FAILED`` attachment is detached and retried once, a
         writable open detaches a leftover matching ``READY`` writable mount and
         re-attaches cleanly once, while a found unfiltered read-only mount
@@ -266,6 +275,7 @@ class SharedVolume:
                 write_kwargs,
                 deadline,
                 cancel=cancel,
+                on_error=on_error,
                 stacklevel=4,
             )
         except HotLoadError as err:
@@ -429,8 +439,10 @@ class SharedVolume:
         """Best-effort detach of an owned attachment within *timeout_sec*.
 
         Defaults to a short bounded timeout, retries on ``COMMIT_IN_FLIGHT``,
-        respects *poll_interval_sec* and *cancel*, and can be retried if detach
-        fails. Always fails open on :class:`HotLoadError` (logging a warning
+        ``DISCARD_INCOMPLETE``, and ``UNAVAILABLE``, respects
+        *poll_interval_sec* and *cancel*, and can be retried if detach fails.
+        Calling it again, or in a process forked after :meth:`open`, changes
+        nothing. Always fails open on :class:`HotLoadError` (logging a warning
         and calling *on_error* if set on :meth:`open`) and returns ``None``.
 
         Args:
@@ -453,11 +465,16 @@ class SharedVolume:
             else timeout_sec
         )
         deadline = _deadline(self._client.options, bound)
+        # A forked child shares the mount path but must not detach the parent's mount.
+        if os.getpid() != self._pid:
+            self._closed = True
+            return
         with self._lock:
-            if (
-                self._commit_owner == threading.get_ident()
-                or not self._owns_attachment
-                or (self._detached and self._commit_owner is None)
+            if self._commit_owner == threading.get_ident():
+                self._record_deferred_close(deadline, poll_interval_sec, cancel)
+                return
+            if not self._owns_attachment or (
+                self._detached and self._commit_owner is None
             ):
                 self._closed = True
                 return
@@ -474,7 +491,7 @@ class SharedVolume:
                 att_id = self._attachment.id
         except HotLoadTimeoutError as err:
             with self._lock:
-                self._closed = True
+                self._record_deferred_close(deadline, poll_interval_sec, cancel)
             logger.warning("detach of %r failed: %s", self._target, err)
             if self._on_error is not None:
                 self._on_error(err)
@@ -498,24 +515,55 @@ class SharedVolume:
     def __exit__(self, *args: object) -> None:
         self.close()
 
+    def _record_deferred_close(
+        self,
+        deadline: float,
+        poll_interval_sec: float | None,
+        cancel: _Cancel | None,
+    ) -> None:
+        self._closed = True
+        self._close_deadline = (
+            deadline
+            if self._close_deadline is None
+            else max(self._close_deadline, deadline)
+        )
+        if poll_interval_sec is not None:
+            self._close_poll_interval = poll_interval_sec
+        if cancel is not None:
+            self._close_cancel = _combine_cancel(self._close_cancel, cancel)
+
     def _cleanup_if_closed(
         self,
         poll_interval_sec: float | None,
         *,
         cancel: _Cancel | None = None,
     ) -> None:
+        if os.getpid() != self._pid:
+            return
         try:
             with self._lock:
-                if not (self._closed and not self._detached and self._owns_attachment):
+                if self._cleanup_attempted or not (
+                    self._closed and not self._detached and self._owns_attachment
+                ):
                     return
                 detach_id = self._attachment.id
+                cleanup_deadline = max(
+                    time.monotonic() + _CLEANUP_TIMEOUT_SEC,
+                    self._close_deadline or 0.0,
+                )
+                effective_poll = (
+                    self._close_poll_interval
+                    if self._close_poll_interval is not None
+                    else poll_interval_sec
+                )
+                effective_cancel = _combine_cancel(cancel, self._close_cancel)
             if _best_effort_detach(
                 self._client,
                 detach_id,
                 self._target,
-                time.monotonic() + _CLEANUP_TIMEOUT_SEC,
-                poll_interval_sec=poll_interval_sec,
-                cancel=cancel,
+                cleanup_deadline,
+                poll_interval_sec=effective_poll,
+                cancel=effective_cancel,
                 on_error=self._on_error,
             ):
                 with self._lock:
@@ -524,6 +572,10 @@ class SharedVolume:
         finally:
             with self._lock:
                 self._commit_owner = None
+                self._close_deadline = None
+                self._close_poll_interval = None
+                self._close_cancel = None
+                self._cleanup_attempted = False
 
     def _retry_after_ref_moved(
         self,
@@ -551,6 +603,16 @@ class SharedVolume:
             self._detached, self._writable = True, False
             if self._closed:
                 raise closed_err
+        if _is_cancelled(cancel):
+            with self._lock:
+                self._closed = True
+            raise HotLoadTimeoutError(f"commit of {self._target!r} was cancelled")
+        if time.monotonic() >= deadline:
+            with self._lock:
+                self._closed = True
+            raise HotLoadTimeoutError(
+                f"attach of {self._source} ({self._target!r}) ran out of time"
+            )
         try:
             fresh = _attach_or_adopt(
                 self._client,
@@ -561,10 +623,41 @@ class SharedVolume:
                 self._write_kwargs,
                 stop_on_codes=_WRITE_REFUSAL_CODES,
                 cancel=cancel,
+                on_error=self._on_error,
             )
-        except HotLoadError:
+        except HotLoadError as err:
+            leaked: VolumeAttachment | None = None
+            if isinstance(err, HotLoadTimeoutError):
+                cleanup_deadline = time.monotonic() + _CLEANUP_TIMEOUT_SEC
+                try:
+                    atts = self._client._list_attachments(
+                        deadline=cleanup_deadline, max_retries=0
+                    )
+                except HotLoadError:
+                    atts = ()
+                candidate = _matching_ready(
+                    atts, self._target, self._source, mode=AttachmentMode.WRITABLE
+                ) or _matching_failed(atts, self._target, self._source)
+                if (
+                    candidate is not None
+                    and candidate.id != old_id
+                    and not _best_effort_detach(
+                        self._client,
+                        candidate.id,
+                        self._target,
+                        cleanup_deadline,
+                        poll_interval_sec=poll_interval_sec,
+                        on_error=self._on_error,
+                    )
+                ):
+                    leaked = candidate
             with self._lock:
                 self._closed = True
+                if leaked is not None:
+                    self._attachment = leaked
+                    self._detached = False
+                    self._owns_attachment = True
+                    self._cleanup_attempted = True
             raise
         with self._lock:
             self._attachment, self._detached = fresh, False
@@ -627,6 +720,7 @@ def _open_attachment(
     deadline: float,
     *,
     cancel: _Cancel | None = None,
+    on_error: Callable[[HotLoadError], None] | None = None,
     stacklevel: int = 4,
 ) -> tuple[VolumeAttachment, bool, str | None, bool]:
     mode = AttachmentMode.WRITABLE if writable else AttachmentMode.READ
@@ -648,6 +742,7 @@ def _open_attachment(
                 extra,
                 stop_on_codes=stop_on,
                 cancel=cancel,
+                on_error=on_error,
                 stacklevel=stacklevel + 1,
             )
             return att, mode is AttachmentMode.WRITABLE, reason, True
@@ -777,6 +872,7 @@ def _attach_or_adopt(
     cleanup_failed: bool = True,
     stop_on_codes: frozenset[str] = frozenset(),
     cancel: _Cancel | None = None,
+    on_error: Callable[[HotLoadError], None] | None = None,
     stacklevel: int = 4,
 ) -> VolumeAttachment:
     if _is_cancelled(cancel):
@@ -803,11 +899,14 @@ def _attach_or_adopt(
         )
     except HotLoadAttachError as err:
         if cleanup_failed:
-            cleanup_deadline = min(deadline, time.monotonic() + _CLEANUP_TIMEOUT_SEC)
-            if time.monotonic() < cleanup_deadline:
-                _best_effort_detach(
-                    client, err.attachment.id, target, cleanup_deadline, cancel=cancel
-                )
+            _best_effort_detach(
+                client,
+                err.attachment.id,
+                target,
+                time.monotonic() + _CLEANUP_TIMEOUT_SEC,
+                cancel=cancel,
+                on_error=on_error,
+            )
         raise
     except HotLoadTimeoutError:
         if not allow_adopt or _is_cancelled(cancel) or time.monotonic() >= deadline:
@@ -930,6 +1029,14 @@ def _best_effort_detach(
         return False
 
 
+def _combine_cancel(a: _Cancel | None, b: _Cancel | None) -> _Cancel | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return lambda: _is_cancelled(a) or _is_cancelled(b)
+
+
 def _canonical_source(text: str) -> str:
     ref = text.strip()
     if not ref.startswith("bdn:"):
@@ -939,7 +1046,10 @@ def _canonical_source(text: str) -> str:
         return f"bdn:{ns.lower()}"
     vol_part, path_sep, path_tail = tail.partition("/")
     if (at := vol_part.find("@")) >= 0:
-        vol_sel = f"{vol_part[:at].lower()}@{vol_part[at + 1 :].lower()}"
+        digest = vol_part[at + 1 :].lower()
+        if hex_digest := digest.removeprefix("b3:"):
+            digest = f"b3:{hex_digest}"
+        vol_sel = f"{vol_part[:at].lower()}@{digest}"
     elif (colon := vol_part.find(":")) >= 0:
         vol_sel = f"{vol_part[:colon].lower()}:{vol_part[colon + 1 :]}"
     else:

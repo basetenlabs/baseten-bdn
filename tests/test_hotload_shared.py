@@ -4,12 +4,15 @@ import http.server
 import inspect
 import json
 import logging
+import os
+import signal
 import socketserver
 import subprocess
 import sys
 import threading
 import time
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -2158,3 +2161,422 @@ def test_commit_cleanup_if_closed_honours_cancel() -> None:
 
     assert elapsed < 0.5
     assert deletes == 0
+
+
+def test_failed_attach_at_deadline_still_detaches_and_reports_cleanup_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._shared.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", fake_sleep)
+
+    failed_att = {**WRITABLE_ATTACHMENT, "state": "FAILED"}
+    deletes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            # Attach returns FAILED with only 0.1s left before the caller's deadline;
+            # cleanup needs its own 2s budget to finish even past deadline.
+            now[0] += 0.4
+            return httpx.Response(202, json=failed_att)
+        if request.method == "DELETE":
+            deletes.append(request.url.path)
+            if len(deletes) == 1:
+                return httpx.Response(
+                    409,
+                    json={
+                        "code": "DISCARD_INCOMPLETE",
+                        "message": "discarding",
+                        "retryable": True,
+                        "retry_after_sec": 0.2,
+                    },
+                )
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    client = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+        ),
+        max_retries=0,
+    )
+    with pytest.raises(HotLoadAttachError):
+        SharedVolume.open(
+            client, SOURCE, target="kernels", tag="v1", timeout_sec=0.5, fail_open=False
+        )
+    assert deletes == [
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+    ]
+
+    # Cleanup failure on HotLoadAttachError surfaces to on_error.
+    errors: list[HotLoadError] = []
+    cleanup_failed = FakeTransport(
+        [
+            Reply(202, failed_att),
+            Reply(
+                500,
+                {
+                    "code": "INTERNAL",
+                    "message": "detach failed",
+                    "retryable": False,
+                },
+            ),
+        ]
+    )
+    with pytest.raises(HotLoadAttachError):
+        SharedVolume.open(
+            sync_client(cleanup_failed, max_retries=0),
+            SOURCE,
+            target="kernels",
+            tag="v1",
+            fail_open=False,
+            on_error=errors.append,
+        )
+    assert len(errors) == 1
+    assert isinstance(errors[0], HotLoadAPIError)
+    assert errors[0].code == "INTERNAL"
+
+
+def test_ref_moved_cancel_during_reattach_detaches_late_writable_mount() -> None:
+    cancel = threading.Event()
+    mounted: dict[str, dict[str, Any]] = {}
+    deletes: list[str] = []
+    posts = 0
+
+    class CancelMidStream(httpx.SyncByteStream):
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __iter__(self) -> Iterator[bytes]:
+            yield self._payload[:10]
+            cancel.set()
+            yield self._payload[10:]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        path = request.url.path
+        if request.method == "POST" and path == "/v1/hotload/volumes":
+            posts += 1
+            if posts == 1:
+                mounted["kernels"] = WRITABLE_ATTACHMENT
+                return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+            # Daemon creates the fresh writable mount before cancel aborts reading the reply.
+            mounted["kernels"] = FRESH_WRITABLE_ATTACHMENT
+            return httpx.Response(
+                202,
+                stream=CancelMidStream(json.dumps(FRESH_WRITABLE_ATTACHMENT).encode()),
+            )
+        if request.method == "POST" and path.endswith(":commit"):
+            return httpx.Response(202, json=REF_MOVED_STRUCTURED)
+        if request.method == "GET" and path == "/v1/hotload/volumes":
+            return httpx.Response(200, json={"volumes": list(mounted.values())})
+        if request.method == "DELETE":
+            deletes.append(path)
+            att_id = path.rsplit("/", 1)[-1]
+            if mounted.get("kernels", {}).get("id") == att_id:
+                mounted.pop("kernels", None)
+            return httpx.Response(204)
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    client = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+        ),
+        max_retries=0,
+        retry_interval_sec=0,
+    )
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", fail_open=False
+    )
+    assert volume is not None
+
+    with pytest.raises(HotLoadTimeoutError, match="cancelled"):
+        volume.commit(lambda _: True, timeout_sec=10.0, cancel=cancel)
+
+    assert "kernels" not in mounted
+    assert deletes == [
+        f"/v1/hotload/volumes/{WRITABLE_ID}",
+        f"/v1/hotload/volumes/{FRESH_ID}",
+    ]
+
+
+def test_deferred_close_preserves_timeout_poll_interval_and_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._shared.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", fake_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+        if request.method == "DELETE":
+            if now[0] < 4.0:
+                return httpx.Response(
+                    409,
+                    json={
+                        "code": "COMMIT_IN_FLIGHT",
+                        "message": "commit in flight",
+                        "retryable": False,
+                    },
+                )
+            return httpx.Response(204)
+        raise AssertionError(request)
+
+    errors: list[HotLoadError] = []
+    client = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(handler), base_url="http://bdn.local"
+        ),
+        retry_interval_sec=0.1,
+    )
+    vol = SharedVolume.open(
+        client,
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=False,
+        on_error=errors.append,
+    )
+    assert vol is not None
+
+    def apply(_: Path) -> bool:
+        vol.close(timeout_sec=10.0, poll_interval_sec=0.5)
+        return False
+
+    vol.commit(apply, timeout_sec=30.0)
+    assert errors == []
+    assert now[0] == pytest.approx(4.0)
+    assert sleeps == [pytest.approx(0.5)] * 8
+
+    # Deferred close's own cancel stops cleanup even when commit had no cancel.
+    now[0] = 0.0
+    sleeps.clear()
+    close_cancel = threading.Event()
+    delete_calls = 0
+
+    def cancel_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal delete_calls
+        if request.method == "POST":
+            return httpx.Response(202, json=WRITABLE_ATTACHMENT)
+        delete_calls += 1
+        close_cancel.set()
+        return httpx.Response(
+            409,
+            json={
+                "code": "COMMIT_IN_FLIGHT",
+                "message": "commit in flight",
+                "retryable": False,
+            },
+        )
+
+    cancel_errors: list[HotLoadError] = []
+    client2 = HotLoadClient(
+        http_client_override=httpx.Client(
+            transport=httpx.MockTransport(cancel_handler), base_url="http://bdn.local"
+        ),
+        retry_interval_sec=0.1,
+    )
+    vol2 = SharedVolume.open(
+        client2,
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        fail_open=False,
+        on_error=cancel_errors.append,
+    )
+    assert vol2 is not None
+
+    def apply_cancel(_: Path) -> bool:
+        vol2.close(timeout_sec=10.0, poll_interval_sec=0.5, cancel=close_cancel)
+        return False
+
+    vol2.commit(apply_cancel, timeout_sec=30.0)
+    assert delete_calls == 1
+    assert sleeps == []
+    assert len(cancel_errors) == 1
+    assert isinstance(cancel_errors[0], HotLoadTimeoutError)
+
+
+def test_close_retries_unavailable_within_deadline_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("baseten.bdn.hotload._shared.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("baseten.bdn.hotload._client.time.sleep", fake_sleep)
+
+    unavailable = Reply(
+        503,
+        {
+            "code": "UNAVAILABLE",
+            "message": "Hot Load manager is restarting",
+            "retryable": True,
+            "retry_after_sec": 0.2,
+        },
+    )
+    fake = FakeTransport(
+        [
+            Reply(202, WRITABLE_ATTACHMENT),
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
+            Reply(204),
+        ]
+    )
+    client = HotLoadClient(
+        http_client_override=fake.sync_client(),
+        max_retries=2,
+        retry_interval_sec=0.1,
+    )
+    errors: list[HotLoadError] = []
+    volume = SharedVolume.open(
+        client, SOURCE, target="kernels", tag="v1", on_error=errors.append
+    )
+    volume.close(timeout_sec=5.0)
+
+    assert errors == []
+    assert sleeps == [pytest.approx(0.2)] * 4
+    assert sum(1 for req in fake.requests if req.method == "DELETE") == 5
+
+
+def test_open_source_unsupported_falls_back_to_read_only_without_retrying(
+    clock: list[float],
+) -> None:
+    unsupported = Reply(
+        501,
+        {
+            "code": "SOURCE_UNSUPPORTED",
+            "message": "source volume format does not support writable mounts",
+            "retryable": False,
+        },
+    )
+    fake = FakeTransport(
+        [unsupported, Reply(200, {"volumes": []}), Reply(202, READ_ATTACHMENT)]
+    )
+
+    volume = SharedVolume.open(
+        sync_client(fake, max_retries=2),
+        SOURCE,
+        target="kernels",
+        tag="v1",
+        timeout_sec=60.0,
+    )
+
+    assert volume is not None
+    assert volume.writable is False
+    assert volume.fallback_reason is not None
+    assert "SOURCE_UNSUPPORTED" in volume.fallback_reason
+    assert clock[0] == 0.0
+    assert [req.method for req in fake.requests] == ["POST", "GET", "POST"]
+    assert fake.requests[0].body["mode"] == "writable"
+    assert "mode" not in fake.requests[2].body
+
+
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_close_in_forked_child_does_not_detach_parents_mount(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets and os.fork require POSIX")
+
+    sock_path = tmp_path / "hl_fork.sock"
+    detached: list[str] = []
+
+    class ForkHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def address_string(self) -> str:
+            return "unix"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            raw = json.dumps(WRITABLE_ATTACHMENT).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_DELETE(self) -> None:
+            detached.append(self.path)
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = _ThreadingUnixHTTPServer(str(sock_path), ForkHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with HotLoadClient(socket_path=sock_path, request_timeout_sec=5.0) as client:
+            vol = SharedVolume.open(client, SOURCE, target="kernels", tag="v1")
+            pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    vol.close()
+                    code = 0
+                finally:
+                    os._exit(code)
+            deadline = time.monotonic() + 5.0
+            while True:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+                if waited:
+                    assert os.waitstatus_to_exitcode(status) == 0
+                    break
+                if time.monotonic() > deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    pytest.fail("close() in forked child did not exit")
+                time.sleep(0.01)
+            assert detached == []
+            vol.close()
+            assert detached == [f"/v1/hotload/volumes/{WRITABLE_ID}"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_open_matches_digest_source_with_or_without_b3_prefix() -> None:
+    bare_source = "bdn:cache/kernels@" + "1" * 64
+    prefixed_att = {
+        **READ_ATTACHMENT,
+        "source": "bdn:Cache/Kernels@B3:" + "1" * 64,
+    }
+    fake = FakeTransport([TARGET_IN_USE, Reply(200, {"volumes": [prefixed_att]})])
+
+    volume = SharedVolume.open(
+        sync_client(fake),
+        bare_source,
+        target="kernels",
+        writable=False,
+        fail_open=False,
+    )
+
+    assert volume is not None
+    assert volume.attachment.id == READ_ID
+    assert [req.method for req in fake.requests] == ["POST", "GET"]

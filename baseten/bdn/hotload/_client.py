@@ -34,13 +34,14 @@ Wire contract (HTTP+JSON over the socket):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import re
 import threading
 import time
 import uuid
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self, TypeVar
@@ -997,6 +998,67 @@ def _rebuilt_response(response: httpx.Response, content: bytes) -> httpx.Respons
     )
 
 
+@contextlib.contextmanager
+def _bound_network_read(
+    response: httpx.Response,
+    deadline: float | None,
+    cancel: _Cancel | None,
+    method: str,
+    path: str,
+) -> Iterator[None]:
+    stream = response.extensions.get("network_stream")
+    orig_read = getattr(stream, "read", None)
+    if stream is None or not callable(orig_read) or not hasattr(stream, "__dict__"):
+        yield
+        return
+
+    def bounded_read(max_bytes: int, timeout: float | None = None) -> bytes:
+        read_end = None if timeout is None else time.monotonic() + timeout
+        if deadline is not None and read_end is not None:
+            end: float | None = min(deadline, read_end)
+        else:
+            end = deadline if deadline is not None else read_end
+        while True:
+            if _is_cancelled(cancel):
+                raise HotLoadTimeoutError(f"Hot Load {method} {path} was cancelled.")
+            step: float | None = None
+            if end is not None:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise httpx.ReadTimeout(
+                        f"response body exceeded deadline on {method} {path}"
+                    )
+                step = remaining
+            if cancel is not None:
+                step = (
+                    _CANCEL_POLL_SLICE_SEC
+                    if step is None
+                    else min(step, _CANCEL_POLL_SLICE_SEC)
+                )
+            try:
+                return orig_read(max_bytes, timeout=step)
+            except Exception as err:
+                if (
+                    type(err).__name__ == "ReadTimeout"
+                    and cancel is not None
+                    and not _is_cancelled(cancel)
+                    and (end is None or time.monotonic() < end)
+                ):
+                    continue
+                raise
+
+    had_read = "read" in stream.__dict__
+    saved = stream.__dict__.get("read")
+    stream.__dict__["read"] = bounded_read
+    try:
+        yield
+    finally:
+        if had_read:
+            stream.__dict__["read"] = saved
+        else:
+            stream.__dict__.pop("read", None)
+
+
 def _send_bounded(
     http_client: httpx.Client,
     method: str,
@@ -1017,15 +1079,22 @@ def _send_bounded(
     ) as response:
         if _is_cancelled(cancel):
             raise HotLoadTimeoutError(f"Hot Load {method} {path} was cancelled.")
+        if deadline is not None:
+            timeout_ext = response.request.extensions.get("timeout")
+            if isinstance(timeout_ext, dict):
+                timeout_ext["read"] = _remaining(deadline)
         chunks: list[bytes] = []
-        for chunk in response.iter_bytes():
-            if _is_cancelled(cancel):
-                raise HotLoadTimeoutError(f"Hot Load {method} {path} was cancelled.")
-            if deadline is not None and time.monotonic() > deadline:
-                raise httpx.ReadTimeout(
-                    f"response body exceeded deadline on {method} {path}"
-                )
-            chunks.append(chunk)
+        with _bound_network_read(response, deadline, cancel, method, path):
+            for chunk in response.iter_bytes():
+                if _is_cancelled(cancel):
+                    raise HotLoadTimeoutError(
+                        f"Hot Load {method} {path} was cancelled."
+                    )
+                if deadline is not None and time.monotonic() > deadline:
+                    raise httpx.ReadTimeout(
+                        f"response body exceeded deadline on {method} {path}"
+                    )
+                chunks.append(chunk)
         content = b"".join(chunks)
     return _rebuilt_response(response, content)
 
@@ -1047,13 +1116,22 @@ async def _async_send_bounded(
     async with http_client.stream(
         method, path, json=json, headers=headers, timeout=timeout
     ) as response:
+        timeout_ext = response.request.extensions.get("timeout")
+        if isinstance(timeout_ext, dict):
+            timeout_ext["read"] = _remaining(deadline)
         chunks: list[bytes] = []
-        async for chunk in response.aiter_bytes():
-            if time.monotonic() > deadline:
-                raise httpx.ReadTimeout(
-                    f"response body exceeded deadline on {method} {path}"
-                )
-            chunks.append(chunk)
+        try:
+            async with asyncio.timeout(max(deadline - time.monotonic(), 0.0)):
+                async for chunk in response.aiter_bytes():
+                    if time.monotonic() > deadline:
+                        raise httpx.ReadTimeout(
+                            f"response body exceeded deadline on {method} {path}"
+                        )
+                    chunks.append(chunk)
+        except TimeoutError as error:
+            raise httpx.ReadTimeout(
+                f"response body exceeded deadline on {method} {path}"
+            ) from error
         content = b"".join(chunks)
     return _rebuilt_response(response, content)
 
