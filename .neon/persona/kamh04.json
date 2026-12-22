@@ -1,0 +1,650 @@
+[
+  {
+    "repo": "baseten",
+    "pr": 52158,
+    "type": "comments",
+    "path": "go/mdn-csi/pkg/cache/state.go",
+    "line": 408,
+    "body": "Fixed in 3dde160c. Startup now computes the mount count before anything else (`loadedVolumeMountCount`). An incomplete view that is mounted, or whose mount state is unknown, is never deleted. If the view has a stale `building` record and the inside marker, the record is dropped (`dropStaleBuildingRecord`). Regression tests: `KeepsMountedViewWithStaleBuildingRecord` and `KeepsMountedIncompleteView`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52158,
+    "type": "comments",
+    "path": "go/mdn-csi/pkg/cache/completion.go",
+    "line": null,
+    "body": "Fixed in 3dde160c. With no record, `checkLegacyFileAtMarkerName` rejects a cached view when the manifest lists `.complete` and the view's `.complete` is a regular file with link count < 2. That is the driver's marker, not a blob hardlink. The view then goes through the existing invalidate-and-rebuild path. The test `LegacyMarkerIsNotTheManifestsFile` starts from an ordinary legacy marker."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52158,
+    "type": "comments",
+    "path": "go/mdn-csi/pkg/cache/completion_test.go",
+    "line": 31,
+    "body": "Fixed in 3dde160c. `manifestWithCustomerMarker` sets `TotalSizeBytes` to the files' total, and `ManifestOwnsMarkerName` asserts `validateManifest` succeeds."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52140,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": 6281,
+    "body": "Fixed in c18c701d: the merge loader refuses a tree with more than one manifest header, so the commit falls back to the full check, which reads the first. Test: `a_merging_commit_with_two_headers_takes_the_full_check`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52140,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/handlers.rs",
+    "line": null,
+    "body": "Fixed in c18c701d: a commit whose own manifest already has a version record is never merged (it publishes alone through the lifecycle checks), and such commits are not carried as followers either. Test: `a_merging_commit_of_a_tombstoned_version_is_not_merged`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52140,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": 6008,
+    "body": "Fixed in c18c701d: the delta's charge now includes the provenance it keeps."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52140,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": 6179,
+    "body": "Fixed in c18c701d: the tree's charge travels with the encoded documents and is held until the merged manifest's uploads finish."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52140,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": null,
+    "body": "Fixed in c18c701d: the permit moves into the decode closure and comes back with the records, so a cancelled commit can't release it while the CPU task still holds the manifest."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51602,
+    "type": "comments",
+    "path": "mp/baseten_dynamo/cache_aware_routing_trtllm/docker/sglang/patches/flashinfer_autotune_seed_fail_open.patch",
+    "line": 488,
+    "body": "**Checkpoints with a standalone quant config can't find any existing seed**\n\nWhen `quant_digest` is non-empty, `_autotune_cache_seed_candidates` returns only `<seed_key>-<env_hash>.json`. The cache key also gains `quant_config_sha256=` (line 94), so seeds named by the old cache key miss too. Every seed that exists today (in-tree, embedded `B10_AUTOTUNE_SEEDS_*`, harvested) is a bare `<seed_key>.json` or an old cache-key name, so none of them is read.\n\nScenario: GLM-5.3-Flash NVFP4 (`81a72e5c397ddbd4.json`) or Nemotron Super NVFP4 (`83d301f0abd4bf87.json`) on the new image. The only candidate is `81a72e5c397ddbd4-<hash>.json`, which doesn't exist. The log says \"seed lookup: none usable\", every shape tunes at startup, and the release seed check fails.\n\nSuggestion: keep the bare seed_key and old cache-key candidates as a fallback for quant-digest checkpoints, or rename the existing seeds and the harvester output in this PR."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51602,
+    "type": "comments",
+    "path": "mp/baseten_dynamo/cache_aware_routing_trtllm/src/common/autotune_seeds.py",
+    "line": 1588,
+    "body": "**First-attempt write-back drops other writers' `_records`**\n\n`harvester.merge_seed(existing_for_merge, ...)` copies `_`-prefixed keys only from the newest local dump, so the volume file's `_records` is replaced, not merged. `_SeedFold.to_dump` likewise keeps `_records` only from the newest rank. Only the REF_MOVED retry path merges existing records with the delta.\n\nScenario: deployment A commits a seed whose `_records` is `{ns1: ...}`. Deployment B has the same seed_key and env, but its rank cache has only ns2 records. B merges, sees the records differ, and commits a file with only ns2, so A's ns1 records are gone from `:latest`.\n\nSuggestion: on the first attempt, merge the existing `_records` per namespace, as the retry path already does."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51602,
+    "type": "comments",
+    "path": "mp/baseten_dynamo/cache_aware_routing_trtllm/bin/autotune_seed_check.py",
+    "line": 280,
+    "body": "**Write-back warnings now fail healthy replicas in the seed check**\n\nEvery `AUTOTUNE_SEEDS WARNING:` line still goes into `env_problems`, and any entry there makes the replica's verdict `failed`. Write-back now logs warnings with the same prefix after the worker is ready (REF_MOVED after retry, commit timeout, unreadable rank cache, byte or file caps, unmount failures). The README says write-back errors never affect the worker.\n\nScenario: a replica uses its seed, finishes autotune, then loses the commit race twice and logs `AUTOTUNE_SEEDS WARNING: commit raced another writer (REF_MOVED) after retry`. The MAPI release or smoke seed check marks it failed.\n\nSuggestion: count only warnings that mean \"starting unseeded\", or give write-back warnings a separate prefix that `WARNING_LINE` doesn't match."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51602,
+    "type": "comments",
+    "path": "mp/baseten_dynamo/cache_aware_routing_trtllm/src/b10_supervisor.py",
+    "line": null,
+    "body": "**A SIGHUP or SIGUSR1 sent while the worker env is built is lost**\n\n`_env_or_errors` wraps `worker_env()` in `_block(SIGHUP, SIGUSR1)` but ignores the list of signals `_block` drained. That window now includes the Hot Load mount (up to 30 s), and dropping the signal breaks the `spawn_restartable` contract that a restart sent mid-spawn starts a fresh worker.\n\nScenario: a dev edits ENV_FILE and sends SIGHUP while the supervisor waits on hotloadd for the writable mount. The signal is drained and discarded, and the worker starts with the old env.\n\nSuggestion: check the drained list, and if it has a signal, release any mount and raise `Restart` (or hand it back to spawn), as `_cancel_seed_writeback` does."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51602,
+    "type": "comments",
+    "path": "mp/baseten_dynamo/cache_aware_routing_trtllm/src/common/autotune_seeds.py",
+    "line": 941,
+    "body": "**Write-back scans the whole persisted autotune cache, not just this boot's keys**\n\n`SGLANG_CACHE_DIR/flashinfer/autotune` is persisted, so rank caches left by older images or FlashInfer versions are published again on every boot. The walk is sorted with old versions first, and the 32 MiB input cap and 64-file cap stop the scan, so stale dirs can use up the budget before the current cache key is reached.\n\nScenario: a long-lived deployment's cache holds 0.7.1, 0.7.2 and 0.7.3 key dirs. After a rollout to 0.7.4, the scan hits the input byte cap on the old dirs, logs \"rank cache input byte cap reached\", and never commits the 0.7.4 tactics.\n\nSuggestion: write back only the cache key dirs this boot wrote (the worker could record them), or skip key dirs whose rank files are older than the worker's start time."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51413,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/interagent/pack_direct.rs",
+    "line": null,
+    "body": "Fixed in 5cbb538b81. The table is now keyed by inode, not by a weak link to the region's handle, so every region of a pack shares one reopen. A held reopen keeps its inode allocated, so the key can't be reused while the entry exists. A deleted pack (nlink 0) is let go on every miss and at least every 10 s. Tested with two independently opened handles, then deleting the pack."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51413,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/interagent/pack_direct.rs",
+    "line": null,
+    "body": "Fixed in 5cbb538b81. When the table is full the read now goes through the page cache and the extra descriptor is closed, and refusals count against the same bound. There's a test with a one-entry table."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51413,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/interagent/service.rs",
+    "line": 1321,
+    "body": "Fixed in 5cbb538b81. When direct reads are on, TRANSFER resolves chunks through a GET variant that skips the slot prefetch, including the resident-gone fallback. Ordinary GET, and TRANSFER with direct reads off, still queue it. A runtime test checks both."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51413,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/interagent/pack_direct_test.rs",
+    "line": null,
+    "body": "Fixed in 5cbb538b81. Each case now evicts the pack's pages first and asserts PackRead::Direct for the aligned and short-tail cases wherever the filesystem supports O_DIRECT (ext4 in the test VM), and Cached for the unaligned case and with direct reads off. A separate test covers a chunk the cache holds whole."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51413,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/interagent/pack_direct_test.rs",
+    "line": null,
+    "body": "Fixed in 5cbb538b81, together with the Copilot thread on the same test: each case evicts first and asserts PackRead::Direct where O_DIRECT is supported."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51413,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/interagent/pack_direct.rs",
+    "line": null,
+    "body": "Fixed in d8c76fb009. Reopens are now scoped to one TRANSFER: each one reopens the packs it reads once and closes them when it ends, so no descriptor outlives the TRANSFER or holds a pack the store reclaims afterwards. The agent-wide table, its bound, pruning and retry timer are gone."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51413,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/interagent/pack_direct_test.rs",
+    "line": 82,
+    "body": "Fixed in d8c76fb009. The cached-chunk test now returns early when the cache check can't see the warmed pages (no cachestat). The alignment test covers the cold path there."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51379,
+    "type": "comments",
+    "path": "rust/bdn/src/storage/metadb.rs",
+    "line": null,
+    "body": "This can hang shutdown. `FlushOptions::default()` waits for the flush to finish, and with `allow_write_stall = false` it also waits for compactions to clear any write stall before it starts. `Store::close` in `Agent::shutdown` calls it with no time limit.\n\nOn a node with an L0 or pending-compaction backlog, or a slow disk (the \"metadb writes failed for Ns with none landing\" case), a rollout SIGTERM leaves `close()` stuck here past `terminationGracePeriodSeconds`. The kubelet then SIGKILLs the agent: no audit Stopped event, no non-zero exit, and the next start replays the WAL anyway. `rust/AGENTS.md` \u00a74 asks for shutdown to finish within a budget below the grace period.\n\nSuggestions:\n- `allow_write_stall(true)`: no writes follow this flush\n- skip the flush when `write_health` already reports metadb writes stuck\n- bound it by the drain budget, and on timeout log and exit non-zero"
+  },
+  {
+    "repo": "baseten",
+    "pr": 51379,
+    "type": "comments",
+    "path": "rust/bdn/src/storage/metadb.rs",
+    "line": null,
+    "body": "256 MiB is well below the combined write buffers: 14 families at 64 MiB each is about 896 MiB. Writes interleave across families, so the oldest log nearly always holds data from most of them. Under saturated load, every time the WAL passes 256 MiB RocksDB force-flushes most families long before any buffer fills.\n\nThat means many small L0 files per cycle, with L0 climbing toward the slowdown and stop triggers on the hot path (e.g. lat Loops pulls). Could we size the cap against the hot families' buffers, or check L0 file counts and compaction on the rig under saturation before this ships?"
+  },
+  {
+    "repo": "baseten",
+    "pr": 51379,
+    "type": "comments",
+    "path": "rust/bdn/src/storage/metadb.rs",
+    "line": null,
+    "body": "**Blocking.** `db` is dropped when this closure returns, which is after `tx.send`. If this thread is descheduled between the send and the drop, it holds the last handle: `close()` returns, and the DB drop (and the LOCK release) runs later on this thread. On timeout it holds the DB open until the flush ends, which may be never.\n\nThe close-then-reopen tests (`the_resident_index_is_rebuilt_at_startup` in reclaim.rs, the reopen tests in store.rs) can then fail with \"lock hold by current process\" under CI load. The server.rs comment \"the store's own close drops the last handle\" also stops being true.\n\nFix: drop `db` before sending (`let r = flush_all_families(&db); drop(db); let _ = tx.send(r);`), or keep the `JoinHandle` and join it on the success path."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51379,
+    "type": "comments",
+    "path": "rust/bdn/src/storage/metadb.rs",
+    "line": 3063,
+    "body": "**Blocking.** This guard misses a full disk. `write_failed` leaves no-space failures out of the failing run on purpose, so `failing_for()` stays `None` when the scratch disk is full, which is the evictor's normal working state. The waiting flush then blocks behind RocksDB's no-space auto-recovery until `CLOSE_FLUSH_TIMEOUT`. `close()` returns `TimedOut`, `Agent::shutdown` fails, StopOutcome::Failed is recorded and the process exits non-zero. That repeats on every restart until space frees up.\n\nFix: skip the flush when the latest write failure was no-space too. Also consider logging a flush failure instead of failing `close()` over it: the writes are already safe in the WAL, and the only cost is a replay on the next start."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51379,
+    "type": "comments",
+    "path": "rust/bdn/src/storage/store.rs",
+    "line": null,
+    "body": "This adds up to 10 s to shutdown after the other stages have used their budgets: the connection drain (up to `shutdown_drain_secs`), then the 10 s uploader wait, then the read-pool join, then this flush. The server.rs comment says `terminationGracePeriodSeconds` is sized to one drain. On a busy rollout the kubelet can SIGKILL the agent in the middle of the flush, and the next start replays the full WAL anyway, which is the exact case this PR is meant to fix.\n\nCould you check the grace period in the chart, or count the flush against the drain deadline?"
+  },
+  {
+    "repo": "baseten",
+    "pr": 51379,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Re-reviewed at 89ffbcec (high). The two items from the last round are addressed, but the 10 s flush timeout brings in three new problems, inline. The first two are blocking.\n\n1. `close()` can return while RocksDB is still open: the flush thread sends its result before it drops its `Arc<Db>`.\n2. A full disk is never skipped, so shutdown stalls 10 s and then exits non-zero on every restart until space frees up.\n3. The flush is added after the drain and the uploader wait, so on a busy rollout it can run past the grace period and get SIGKILLed partway through."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51103,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. The fix is right and matches the untracked path. One thing to change: the new comment in `unpublish` says chowder detaches any FUSE mount before reporting \"no unit\", but it doesn't. `launcher::unmount` gets NotFound from `find_claiming_unit` (`launcher.rs:622`) before any detach runs. What makes this safe is the rmdir in `remove_target_path`, which fails EBUSY on a mount that's still attached. Suggested wording:\n\n```rust\n// No unit means the stop already ran (e.g. a call the kubelet gave up\n// on). chowder does not detach in that case; the rmdir in\n// remove_target_path fails EBUSY on any FUSE mount still attached, so\n// a live mount is never reported as gone.\n```"
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli.rs",
+    "line": 2146,
+    "body": "**Perf regression: v3 pushes lose prior-version reuse.** `load_prior_push_context` now runs only for `V2`, and `push_v3::upload_file_chunks` has no delta reuse. So every chunk goes through `upload_chunk_deduped` / `upload_encrypted_chunk_deduped` and PUTs its full body, unless `--check-presence` is set, and that is off by default. Since every push to an encrypted volume is now v3, this affects all of them.\n\nExample: re-pushing a 200 GB model with one config file changed. v2 skipped the upload for every unchanged chunk. v3 PUTs all ~25k 8 MiB bodies again, so the re-push costs as much as the first upload.\n\nSuggestion: load the prior v3 head's `ChunkRef`/chunkmap entries by path and size, and skip the upload when the sealed digest matches, as `read_chunk_parts` does for v2. Or default presence checking on for v3."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/handlers.rs",
+    "line": 483,
+    "body": "**A commit with no policy can undo a concurrent `--no-encrypt`.** Rewriting `(Keep, Some(policy))` to `Set(policy)` uses the policy captured when the session began, not the head's policy at commit time.\n\nScenario: writer B begins a default push on an encrypted volume, so its session carries suite 1. Writer A then commits `--no-encrypt`, and the head now has no policy. B commits with no `encryption_policy`, this rewrites it to `Set(suite 1)`, and the volume is encrypted again. A's explicit removal is silently lost.\n\nSuggestion: only `Set` from the session when the policy was explicitly requested at begin (track that intent separately), or reject with `ENCRYPTION_POLICY_MISMATCH` if the head's policy changed after the session began. Also worth checking: if a `Set` equal to the head's current policy counts as a policy change, every commit to an encrypted volume bumps `sequence`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli.rs",
+    "line": 2548,
+    "body": "**`--keep-existing` + `--encrypt`/`--no-encrypt` silently drops the policy change.** The policy is sent only through `commit_first_version_with_policy`. When the volume already has a head, that commit returns `FirstVersionCommit::Kept`, and the policy is discarded along with the version.\n\nScenario: on a volume with a plaintext head, `cannery push --keep-existing --encrypt` exits 0 and the volume still has no policy. Later default pushes keep writing plaintext while the user believes the volume is encrypted.\n\nSuggestion: reject the flag combination, or on `Kept` fail or warn when the kept head's policy differs from the one requested."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/root_loader.rs",
+    "line": 540,
+    "body": "Misses never actually get demand priority. The doc says a miss raises its segments to demand priority, but `RootLoader::run` never subscribes to `closure.demand()`, so `raise_demand()` has no effect and segments are read in plain FIFO order.\n\nOn a root with ~2k shards and ~50k chunkmaps, opening a file whose chunkmap is queued last means its GET (and then each chunk GET) waits in `named_by_a_growing_closure` until the loader has worked through almost the whole tree, which can take minutes on every first read.\n\nSuggest having the loader watch `demand()` and move the unread segments a waiting reader needs to the front of `pending`, or letting the miss path fetch the needed segment directly."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/root_loader.rs",
+    "line": null,
+    "body": "A data segment that fails its digest check is refused permanently instead of being refetched. `read_object` maps every `read_chunkmap` error to `Unread::Refused`, including `IndexedSegmentError::DigestMismatch` from `index.segment(..)`. That breaks the module's own rule that a digest mismatch isn't a refusal, and it's handled differently from shards.\n\nIf a stored data segment goes bad, every miss in the session for a chunk under it gets DATA_LOSS (\"manifest ... is invalid\"), even though origin has a good copy.\n\nSuggest mapping `DigestMismatch` to `Unread::Mismatch` so `apply` drops the stored copy and reads the segment from origin again."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/root_loader.rs",
+    "line": 339,
+    "body": "Top-level `chunkmap.v3` objects are never checked against their digest, here or in the mount (`lazy_tree.rs:360`). `ChunkmapV3::parse_for_record` says \"The caller checks the digest and size of the reference\", but both callers check only the size.\n\nA stored copy that's damaged but keeps its length either:\n- fails to parse: the loader refuses it for good (DATA_LOSS for the session), and the mount caches `V3Chunkmap::Refused` for the generation, so the file returns EIO until a remount; or\n- still parses: both use the wrong chunk digests and suite-1 `plain_digest` keys, so reads fail or decrypt to garbage.\n\nSuggest checking `record.digest` against the body before parsing, and on a mismatch dropping the stored copy and refetching, as for shards."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/runtime.rs",
+    "line": 5727,
+    "body": "Waits on a partial closure have no time limit. `named_by_a_growing_closure` (session GET and exact PIN) and `RootClosure::complete` (recursive PIN/FETCH around L5986 and L8501) wait until the closure grows or completes, but the loader retries every non-404 failure forever and waits forever while no session has origin credentials (`NoOrigin`).\n\nExample: the session's cannery token expires mid-load and origin returns 403 from then on. The closure never completes, so every recursive FETCH (including the mount's background `watch_closure_fetch`) never answers, every GET that misses parks an agent task until the client times out, and Resident warm mounts never reach Ready.\n\nSuggest a deadline on these waits that returns UNAVAILABLE, or having the loader settle a segment after repeated failures."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/runtime.rs",
+    "line": null,
+    "body": "The new miss rule runs before the membership check and treats every digest without `object_size` as unnamed. It never consults `scratch_member_size`, which the check under the lock still accepts.\n\nSo if a session has joined a scratch domain and also has a `manifest.v3` root whose loader is still running (or has refused a shard), an exact PIN of a chunk held through the scratch domain now blocks until the v3 closure completes (possibly forever, see the deadline comment), then fails with DATA_LOSS if any shard was refused. Before this change that PIN succeeded at once.\n\nSuggest skipping digests a scratch/joined domain already holds (`scratch_member_size`) before applying the miss rule, or only applying it after both lookups miss."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/chowderfs.rs",
+    "line": 14916,
+    "body": "Lazy shard and chunkmap loads now run synchronously in `dispatch_request` while it holds `dispatch_epochs.enter()`. The epoch comment says waiting on reads there would \"stall a swap behind data traffic\", and `load_lazy` blocks on agent GETs for the shard, its ancestor shards and chunkmaps, which in turn wait on the agent's background loader through the miss rule.\n\nOn a large v3 mount, a few LOOKUP/READ ops can each tie up a dispatch thread for seconds or more. Once the dispatch threads are used up, other FUSE ops stall, and a generation swap waits on the held epochs.\n\nSuggest loading outside the dispatch epoch (e.g. on the async read workers, replying after the load) and bounding how long a dispatch thread can wait."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/hotload/endpoint.rs",
+    "line": 576,
+    "body": "Endpoint close can take much longer than the documented 5 s when the agent stops answering but keeps the connection open. `give_back_landings` applies the 5 s timeout to each DEREGISTER_LANDING and runs 16 at a time, so the total is ceil(N/16) x 5 s, and `hang_up` (including the daemon's own exit) waits for all of it.\n\nWith 320 landings and a wedged agent, `hang_up` waits ~100 s before END and the connection close. That delays the release of everything else and holds up the daemon's exit on a `bdn-csi` unit update.\n\nSuggest one 5 s deadline around the whole give-back, leaving whatever's left to the connection close."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/lazy_tree.rs",
+    "line": null,
+    "body": "The per-record chunkmap checks (content_size, and \"shard declares encryption\") only run for whichever file loads a shared chunkmap first. `ensure_extents` skips `read_chunkmap` once `v3_chunkmaps` holds the digest, and the loader drops records whose digest is already queued (`root_loader.rs:775`).\n\nIf file A (plaintext shard) and file B (shard that declares encryption) name the same plaintext chunkmap: read A first and B is served plaintext with no refusal; read B first and B is refused. The result depends on read order.\n\nSuggest caching the parsed object by digest but still running each record's content_size and declared_encrypted checks against it on first use for that inode."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/hotload/driver.rs",
+    "line": 41,
+    "body": "Source inspection now accepts a `manifest.v3`, including for writable attachments, but a writable mount can't build on one: `node_api` seeds it from the pinned source (`Seed::Source`) and `ChowderFs` startup returns \"a manifest.v3 root, which a writable mount cannot build on\".\n\nSo a writable Hot Load attach of a volume whose pinned version is v3 passes inspection; hotloadd writes the write token and mountpoint record and starts the unit; then the mount fails at startup and the pod sees a generic MountFailed after the attach seemed to succeed.\n\nSuggest refusing a v3 source for writable attachments at inspection with a typed Reason, or returning the manifest kind from `inspect_source` so `node_api` can refuse before it writes the token and mountpoint and launches the unit."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/chowderfs.rs",
+    "line": 14916,
+    "body": "A first LOOKUP/GETATTR/READDIR/READ on a manifest.v3 mount can freeze the whole mount while shards and chunkmaps are fetched. `load_lazy` runs at the top of `dispatch_request` (the io_uring `AsyncDispatch` path, which is meant to be non-blocking) and of the sync dispatch (~L8024) while the dispatch epoch guard is held, and it does `self.blocking(get_retrying(..))` for the shard, its ancestor shards and chunkmap segments, or waits on `LazyTree`'s Condvars for another op's load.\n\nFailure: right after mount, `ls -R` or several processes opening files touch unloaded shards. Each dispatch thread/ring worker blocks on an 8 MiB shard GET (or on a chunkmap GET that waits for the root loader to grow the closure), or on a Condvar for another thread's load. With every dispatch thread waiting, reads of already-loaded files stall too, `quiesce_dispatches` on a swap times out and falls back to the TTL backstop, and the blocked syscalls can't be interrupted.\n\nI know the off-dispatch load is RUN-2514. Two parts look worth fixing before a writer produces v3, even if the full move waits: the epoch guard is held across the wait, and FUSE INTERRUPT is ignored. Suggested direction: park the request and reply on completion, as READ does with the read pool."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50525,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/chowderfs.rs",
+    "line": 8423,
+    "body": "A READ of a small slab-backed v3 file pins its whole slab, but the claim budget is charged only the file's size. `v3_claim` passes `vec![*slab]` to `touch_file_claim` with `bytes = file_size`, and `claim_followers` (~L3713) does the same for follower files, since a v3 slab file's `Content::Object` is the slab's Chunk digest charged at `entry.live_size()`.\n\nFailure: a volume of thousands of 4 KiB files packed into many 8-64 MiB slabs. Reading them creates file claims that each PIN a full slab while the budget records 4 KiB, so the mount holds many GiB pinned on the node while `budget.try_charge` reports almost nothing used. The budget no longer caps what the mount keeps resident.\n\nSuggested fix: charge the slab's stored size (the inode's `object_size`) when a claim names a slab, or claim the file's range rather than the slab digest."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46856,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/commit.rs",
+    "line": 775,
+    "body": "Fixed in 58f4c496: a file past one chunkmap segment (about 1 TiB) is refused with `REGION_INVALID`, the same limit the memory-region commit has, until transfers read whole chains."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46856,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/control.rs",
+    "line": null,
+    "body": "58f4c496 refuses a second commit of a path whose settle is still running (retryable `FILE_UNSETTLED`), so retries no longer queue workers behind the lock. Holding the I/O lock through an agent outage matches a close's settle, and writes can't land during an outage anyway, so I left that without a deadline."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46856,
+    "type": "comments",
+    "path": "rust/bdn/docs/chowder/HOTLOAD-API.md",
+    "line": null,
+    "body": "Fixed in 58f4c496: the doc now says a commit of the same name and region answers the existing blob, so delete it first and then commit the file again."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46856,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/commit.rs",
+    "line": 728,
+    "body": "Withdrawal on rewrite is the intended contract, and the e2e test checks it. The PR description was stale; it now says the blob reads withdrawn once the file changes, and the Testing line matches."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46325,
+    "type": "comments",
+    "path": "rust/bdn/src/storage/metadb.rs",
+    "line": 5708,
+    "body": "Fixed in 959056b0: a scratch SEAL now holds each digest's read guard through its commit, as `tag_scratch_domain` does. A reclaim either sees the chunk in use and leaves it, or finishes first and the SEAL lands its own copy. Regression test: `a_scratch_seal_waits_out_a_reclaim_of_the_digest_it_dedups_onto`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/chowder-wire/src/spec.rs",
+    "line": 214,
+    "body": "**Older peers lose the whole error message.** `encode_detail` sends any refusal that has a reason as detail kind 2, and no HELLO capability gates this. A decoder from before this PR turns kind 2 into the message `unknown detail type: 2`.\n\nScenario: the agent DaemonSet is upgraded but the node's mountd (or a workload's chowder client behind hotloadd, which now relays `reason`) is not. Cannery answers a claimed PUSH with 409 CLAIM_HELD, and the agent sends it as kind 2. The old mountd's `from_claimed_push` looks for `CLAIM_HELD` in the message text, so it misses the held claim and answers a generic refusal instead of 409. Every other relayed RESOLVE/PUSH/COMMIT refusal also reaches old clients with no text.\n\nSuggest: send kind 2 only to peers that advertise a capability for it, and send kind 0 with the plain message to everyone else."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/config.rs",
+    "line": 897,
+    "body": "**This mountd with an older agent no longer recognizes a held claim.** `from_claimed_push` now matches CLAIM_HELD only on `remote.reason`, and the check on the message text is gone. An older agent that offers `push-claim` puts CLAIM_HELD only in the message (`cannery API error (409 CLAIM_HELD): ...`), so `reason` is `None`.\n\nScenario: mountd rolls out before the agent, and a writable create's empty seed finds the claim held. The pod gets the generic ABORTED/500 path instead of the retryable `409 CLAIM_HELD` with `retry_after_sec`.\n\nSuggest: keep the message-text check as a fallback when `reason` is `None`, or gate it on a capability that implies reasons."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/log.rs",
+    "line": 794,
+    "body": "**Mount logs that already hold a `CommitRefused` entry can no longer be read after the upgrade.** `reason` is appended to the `CommitRefused` body, but the entry kind stays `COMMIT_REFUSED` and `LOG_VERSION` isn't bumped. Decoding an old body without the trailing string fails, so `read_log` reports `LogError::Corrupt`.\n\nScenario: a writable mount had a commit refused under the old mountd. After the upgrade, the resume refuses the log as corrupt, and the mount's uncommitted writes are stranded. A rollback has the same problem in reverse.\n\nSuggest: add a new kind (e.g. `COMMIT_REFUSED_REASONED`) and decode the old kind with no reason, the way `COMMIT_REQUESTED` / `COMMIT_REQUESTED_GUARDED` already work."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/commit.rs",
+    "line": null,
+    "body": "**A commit the pod was told failed can be published after a mountd restart.** The \"agent predates commit-guard\" refusal used to be `CommitError::Refused`, which `settle_commit` logs as `CommitRefused`. It is now `CommitError::Local`, which isn't logged, and it is raised after `CommitSent` was logged. A resume therefore lands at `Stage::Sent` and sends the request again.\n\nScenario: during a rollout, a guarded commit reaches an agent without commit-guard. The pod sees `COMMIT_FAILED` with `retryable: true` and retries under a new id. mountd then restarts, finds `CommitSent` with no `CommitRefused`, and re-sends the old request to the now-upgraded agent, which publishes it. Either two commits move the tags, or the pod's retry fails with REF_MOVED.\n\nSuggest: keep this case logged as a refusal, or run the capability check before `CommitSent` is logged."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/agent/uploader.rs",
+    "line": 1660,
+    "body": "**Unrelated origin refusals are recorded as a lost upload session.** Every 404/410 with an envelope, both at COMMIT here and in `LeaseAnswer::read` (around L1304/L1315), goes through `session_gone`. That records `Reason::UploadSessionExpired` no matter what Cannery actually returned.\n\nScenario: a recovery commit is answered 410 RECOVERY_VOUCHER_EXPIRED or 410 AGENT_SESSION_EXPIRED. The target is failed durably under UPLOAD_SESSION_EXPIRED, and the mount reports `write.error = {code: UPLOAD_SESSION_LOST, retryable: true}`. A client then retries a commit that can never publish, and the real reason is lost from the durable record.\n\nSuggest: record origin's own reason (via `Reason::from_name`), and map only NOT_FOUND / UPLOAD_SESSION_EXPIRED to `UploadSessionExpired`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/commit.rs",
+    "line": 514,
+    "body": "**A failed re-PUSH that a retry would fix is reported as permanent.** `repush` marks every remote refusal that isn't a lost answer or a restart-transient message as `COMMIT_REJECTED` (`retryable: false`). That includes UNAUTHENTICATED (an expired token), INTERNAL and NOT_FOUND, even though the next attempt reads `fresh_headers()` again and could succeed.\n\nScenario: the pod's token expires between commits. The re-PUSH of a pending epoch's target is refused UNAUTHENTICATED, and the pod sees `retryable: false` and gives up, although the next `:commit` would mint a fresh token and publish.\n\nSuggest: mark only FAILED_PRECONDITION / INVALID_ARGUMENT (the agent's failed-target answers) as rejected, and leave token and internal failures as `COMMIT_FAILED`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/chowder-wire/src/spec.rs",
+    "line": 214,
+    "body": "Nothing checks that the client can read `detail_kind=2` before the agent sends it: there's no HELLO capability and no schema check. An older mountd, hotloadd or pod client decodes these frames as \"unknown detail type: 2\" and loses the message text.\n\nDuring a mixed rollout:\n- An old mountd's `remote_names_failed_target` checks for \"the upload target failed\" in `detail()`. That check no longer matches, so the target is never marked dead and the absorb/re-run path never fires.\n- An old mountd's `from_claimed_push` looks for `CLAIM_HELD` in the message, so it no longer recognizes a held claim.\n- Every cannery refusal relayed through `map_cannery_error` (RESOLVE, PUSH, JOIN) loses its text for older clients.\n\nSuggestion: have the client offer a capability such as `error-reason` in HELLO, and send kind 2 only to clients that offered it. Send kind 0 to everyone else."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/log.rs",
+    "line": 794,
+    "body": "`CommitRefused` gains a field but keeps `kind::COMMIT_REFUSED`, and the derived decoder rejects a payload that is too short or has trailing bytes.\n\nCompaction keeps these entries, so a log written by the old mountd can still hold one. After the host unit updates, `read_log` \u2192 `LogEntry::decode` fails with \"truncated payload\", and `parse` returns `LogError::Corrupt`. The mount can't resume, which puts its uncommitted writes at risk. Rolling mountd back fails the same way on new entries, with \"payload has trailing bytes\".\n\nSuggestion: give the new layout a new entry kind and keep decoding the old kind without a reason, as `COMMIT_REQUESTED` / `COMMIT_REQUESTED_GUARDED` already do. A `since`-schema field would also work."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/config.rs",
+    "line": 897,
+    "body": "This now matches only `remote.reason == CLAIM_HELD`. Older agents carry the reason only in the message text (`cannery API error (409 CLAIM_HELD)`), and the message-text fallback was removed. The test now asserts that the text-only form returns `None`.\n\nIf the mountd/host units roll before the bdn-agent DaemonSet, a claimed PUSH that meets another writer's claim comes back as a plain ABORTED with no reason. `Refusal::of_code` doesn't map that, so the pod never gets the retryable 409 `CLAIM_HELD` with Retry-After.\n\nSuggestion: during the transition, also accept the reason from the message when `remote.reason` is `None`, or gate the new behavior on the agent's capability."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/storage/metadb.rs",
+    "line": 2118,
+    "body": "Nearly every failure now carries a reason, so almost every failed target record is written at `TARGETS_V6`. Before this change, failed targets were always written at schema 2, and the comment above says only records that need the new schema should use it.\n\nIf the agent is rolled back, the previous release's `decode_value` returns \"unknown target record schema version: 6\". The targets column family is loaded with `?`, so loading sessions and targets fails and the agent can crashloop on the node.\n\nSuggestion: keep records without a reason readable by the previous release, for example by putting the reason in a trailing optional field that older decoders skip. If that isn't practical, call out in the PR description that rolling back across this release breaks."
+  },
+  {
+    "repo": "baseten",
+    "pr": 46048,
+    "type": "comments",
+    "path": "rust/bdn/src/mount/commit.rs",
+    "line": null,
+    "body": "This catch-all sends Internal, DataLoss and Unknown to `CommitRejected` (`retryable: false`). Unknown is also what `logged_refusal` falls back to. These are agent faults that a retry can clear, not refusals the same request will get again. `CommitError::repush` already treats only FailedPrecondition and InvalidArgument as rejected.\n\nExample: a metadb write fails while the agent persists the COMMIT intent, so the agent answers INTERNAL. The pod sees `{code: COMMIT_REJECTED, retryable: false}` and gives up on a commit that the next `:commit` would have published.\n\nSuggestion: map only FailedPrecondition, InvalidArgument, PermissionDenied, NotFound and Unimplemented to `CommitRejected`, and every other code to `CommitFailed`."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "backend/bdn/bdn_config.py",
+    "line": 230,
+    "body": "**important**: With the flag on, a CPU-only deployment (no GPU type) is treated as running on a node that has bdn-agent, so it gets the Hot Load volume. If its node has no bdn-csi node plugin, the pod never starts. `bdn_node_driver_runs_on_gpu` returns True for an empty gpu_type and blocks only T4, and `_get_cannery_cache_hot_load_enabled` (base_model_deployer.py:694) relies on it. The operator checks only that the CSIDriver object exists in the cluster, not that the pod's node runs the plugin. Fix: check that the bdn-agent DaemonSet actually lands on CPU (and TPU) node pools on every workload plane. If it does not, return False for no-GPU and TPU types, or have the operator check `deploy_model.gpu_type` and `has_gpus()` before rendering the volume.\n\n**Failure scenario:** Org has ORG_ENABLE_BDN_STARTUP_CACHE and ORG_ENABLE_BDN_STARTUP_CACHE_HOTLOAD on. It deploys a CPU truss to a cluster where bdn-agent has the nodeSelector gpu.deploy.client=true (as on ori/lat/dat-bkk). The CSIDriver exists, so the operator keeps hot load. The pod is scheduled on a CPU node with no bdn-csi plugin, and the bdn-hot-load volume never publishes. The pod sits in ContainerCreating forever, and no restore container runs to fall back to the pull."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "backend/oracles/model_deployer/base_model_deployer.py",
+    "line": null,
+    "body": "**important**: The T4 and BIS guards return None, not False. `_merge_with_base_payloads` dumps the override with exclude_none, so an explicit `cannery_cache_hot_load_enabled=True` in the org or model payload survives the merge on T4. The same happens whenever the flag is off, because the function returns None at line 683 before any guard runs. The operator does no GPU-type check of its own, so it renders the Hot Load volume on a T4 node that has no bdn-agent. Fix: on an unsupported GPU type, return an explicit False whether or not the flag is on (False is not excluded and overrides the payloads). Or have the operator drop the opt-in itself from `deploy_model.gpu_type`.\n\n**Failure scenario:** An org payload sets cannery_cache_hot_load_enabled=True (the field's documented per-org opt-in) and the org deploys on a T4. `_get_cannery_cache_hot_load_enabled` returns None, the merged payload keeps True, and the operator's CSIDriver check passes cluster-wide. The pod gets a bdn-hot-load volume that no T4 node publishes and never starts."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "operator/core/workload_actions/actions.py",
+    "line": 1,
+    "body": "**important** (line 3324, outside the diff): LOOPS_HOTLOAD_SOCKET can now point the model container at /bdn/hotload.sock even though that container does not mount the Hot Load volume. The gate still uses `bdn_hot_load_enabled`, which this PR widened to include the cache-only landing, while the model container mount moved to `bdn_hot_load_model_container_enabled`. Fix: gate `loops_hotload_socket` on `bdn_hot_load_model_container_enabled`.\n\n**Failure scenario:** A Loops sampler has loops_cannery_weight_sync_enabled, a bdn_hot_load_config with enabled=False and a `loops` read grant (kept as tokenless), and the cache Hot Load opt-in. bdn_hot_load_enabled is True because of the cache, so LOOPS_HOTLOAD_SOCKET=/bdn/hotload.sock is set. The model container has no /bdn mount, so every Loops weight load through the socket fails with ENOENT. Before this PR no socket env was set in this case."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "operator/core/services.py",
+    "line": 430,
+    "body": "**important**: On a workload plane whose bdn-csi predates volume-scoped grants, every opted-in pod gets stuck. The only check before rendering is whether a CSIDriver named bdn.csi.baseten.co exists, which says nothing about the bdn-csi version. The new cache grant is always narrowed (`volumes: [ov-\u2026]`), and the flag comment says an older bdn-csi refuses that at NodePublishVolume, with no fallback. An org flag cannot be limited to the workload planes that run the new agent, because an org's deployments span many of them. Fix: detect the capability on the workload plane (for example a CSIDriver label or annotation stating the bdn-csi version or feature) and drop the landing when it is missing, just as the operator does for a missing driver.\n\n**Failure scenario:** An org is flagged on, and one of its workload planes still runs an older bdn-agent/bdn-csi. The CSIDriver exists, so the landing is kept and the pod's bdn-hot-load volume carries a narrowed caches grant. bdn-csi rejects the grant at NodePublishVolume, and the pod never starts on that workload plane."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "operator/core/services.py",
+    "line": 521,
+    "body": "**important**: A brief CSIDriver lookup failure (API timeout or 5xx) changes the rendered pod spec. The deploy drops the Hot Load landing, the deployment hash changes, and Knative rolls a new revision. The next successful lookup flips it back and rolls again. Errors are not cached, so each deploy during an API-server problem can flip the spec. Fix: on a lookup error, reuse the last known good answer (keep it cached past the TTL), or retry before falling back, so one failed read does not change the revision.\n\n**Failure scenario:** A redeploy or scale-config deploy arrives while the API server returns 503 for read_csi_driver. `_cache_hot_load_unavailable_reason` returns bdn_csi_driver_lookup_error, and the ksvc is rendered without the bdn-hot-load volume or the CANNERY_HOT_LOAD_SOCKET env. That is a new revision, and every pod restarts. The next deploy, with the lookup working, renders the volume again and rolls every pod a second time."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "operator/core/workload_actions/actions.py",
+    "line": 1,
+    "body": "**important** (line 2966, outside the diff): A Hot Load config with enabled=False previously rendered no Hot Load volume unless GPU snapshots were on. Now the cache landing alone renders the volume, so that config's tokenless grants reach bdn-csi and the cache-restore socket. A grant that used to be inert can now fail NodePublishVolume or widen what the restore can read. Fix: when only the cache landing needs the volume (`not bdn_hot_load_model_container_enabled`), render only the cache grant, not the disabled config's grants.\n\n**Failure scenario:** A truss has `hotload.enabled: false` with an access grant that an older bdn-csi on some workload plane does not accept (for example a tag-narrowed grant). With the cache opt-in on, the pod now carries that grant in its bdn-hot-load volume attributes, bdn-csi refuses it, and the pod never starts. Before this PR it deployed fine."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "operator/core/workload_actions/actions.py",
+    "line": 2987,
+    "body": "**nit**: The snapshot read grant is now matched on the full scope instead of the namespace. Existing GPU-snapshot deployments that have a narrowed grant on `snapshot-<version>` now get an extra wildcard read grant appended instead of `read` added to their grant. That changes their rendered spec and deployment hash when this operator rolls out, and widens their read to the whole snapshot namespace. Fix: confirm this change is intended. If it is not, keep namespace matching for the snapshot grant and use scope matching only for the cache grant.\n\n**Failure scenario:** A snapshot-enabled deployment has bdn_hot_load_config.namespace_grants=[{namespace: snapshot-abc, volumes: [v1], capabilities: [write]}]. Before: one grant with capabilities [write, read]. After: that grant unchanged plus {namespace: snapshot-abc, capabilities: [read]}. The md5 hash changes, so the next deploy rolls every pod, and the pod can read every volume in the namespace."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "operator/core/workload_actions/llm_service_actions.py",
+    "line": 1,
+    "body": "**nit** (line 608, outside the diff): For BIS, an explicit opt-in is logged and then ignored, which is a quiet fallback. Django's BIS guard returns None, so an explicit org or model True still reaches the operator, and the warning repeats on every deploy. Fix: return an explicit False for BIS in `_get_cannery_cache_hot_load_enabled`, so the payload never says something the operator will ignore.\n\n**Failure scenario:** An org payload sets cannery_cache_hot_load_enabled=True for all models. Every BIS deploy logs 'is ignored', the payload Django reports says Hot Load landing is on when it is not, and the LLMService restore always pulls from origin."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "backend/feature_flags/flags.py",
+    "line": 211,
+    "body": "**nit**: The PR adds many comments of several lines, which breaks a rule in the repo-root AGENTS.md (loaded by /CLAUDE.md through `@AGENTS.md`). Examples: the 8-line flag comment here, services.py:467-470, actions.py:2947-2950 and 2985-2987, and the Jinja comments in the cache-restore block. Fix: cut each to one line about the hidden constraint, or delete it.\n\n**Failure scenario:** CLAUDE.md -> AGENTS.md: \"Default to no comment \u2014 most changes add zero comments. Write one only for a hidden constraint, non-obvious invariant, or workaround the code cannot show, in one line.\" Lines 211-218 of flags.py are an 8-line comment."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45680,
+    "type": "comments",
+    "path": "backend/oracles/tests/model_deployer/operator/test_operator_model_deployer.py",
+    "line": 1,
+    "body": "**nit** (line 263, outside the diff): The new BIS test patches `OracleVersion.is_bis_deployment` inline with `mock.patch.object(...)` rather than through a fixture. That breaks a rule in backend/AGENTS.md (loaded by backend/CLAUDE.md). Fix: move the patch into a `@pytest.fixture`.\n\n**Failure scenario:** backend/CLAUDE.md -> backend/AGENTS.md: \"Mocks as fixtures, not decorators: Wrap `patch(...)` inside `@pytest.fixture`.\" Line 263 calls `mock.patch.object(OracleVersion, \"is_bis_deployment\", new_callable=mock.PropertyMock, return_value=True)` inline in the test body."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "go/clamshack/pkg/cache/store.go",
+    "line": 1263,
+    "body": "**Expiry can delete a chunk that a coalesced fill just marked ready, and the waiter gets a 5xx.**\n\nIn `streamCoalescedSubchunks` (coalesced_fill.go ~L436), the leader checks `s.store.contains(key)`, discards the origin bytes and calls `markReady`. But `contains` only stats the file and never sets `touchedPaths`. So if K is >24h idle and on the expiry candidate list, `expireIfIdle(K)` finds no mark and an old mtime, and removes it. The waiter's `openValidatedCachedFile` then gets a cache miss, and the client gets `writeCacheError` \"cache read failed\" instead of the bytes the leader had in hand.\n\nBefore this PR, only LRU at \u226590% utilization could delete the file in that gap. Now any idle chunk can, at any utilization.\n\nSuggest: have `contains` (or that call site) store the path in `touchedPaths` under `s.mu.RLock`, like `Open` now does."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "go/clamshack/pkg/cache/store.go",
+    "line": 1264,
+    "body": "**This holds `mu` (exclusive) and `writeMu` across a synchronous Stat + unlink, for every candidate, on every pass.**\n\nThat blocks every `Open` RLock (hits) and every `putFromReader` rename (fill publishes) once per candidate. Before, an exclusive-lock walk like this only happened when LRU cleanup fired at 90%. Example: a day-old bulk fill leaves ~100k idle chunks, so the next pass takes and releases the write lock 100k times with an unlink inside each. A pending writer also blocks new RLocks, so hit latency spikes for the whole pass. On a disk returning slow EIOs, each failing remove holds both locks for the full I/O timeout.\n\nSuggest: under the lock, rename the file to a trash path (or just re-check the mark/mtime), then unlink outside `mu`. Or work in small batches and yield the lock between them."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "go/clamshack/pkg/cache/store.go",
+    "line": 1200,
+    "body": "nit: `expireIdle` lstats every entry in the epoch dir every `cleanupInterval` (5m), whatever the utilization. It also collects every candidate into an unbounded slice before removing any. On multi-TB caches that's millions of lstats every 5 minutes. When a large cohort crosses 24h at once, the slice can reach hundreds of MB.\n\nSuggest: cap candidates per pass and remove as the walk goes. Also consider a longer tick than `cleanupInterval`, since the default `expireAfter` is 24h."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "go/clamshack/pkg/cache/store.go",
+    "line": null,
+    "body": "nit: the `Chtimes` error is ignored, but the `touchedPaths` mark is still deleted after this. If `Chtimes` fails (transient EIO, say), the hit leaves no trace, and the next expiry pass can remove an entry that was just read. The new comment says expiry \"always sees one of them\", but that only holds when `Chtimes` succeeds.\n\nSuggest: keep the mark (and log/count the fault) on errors other than ENOENT."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "helm/charts/clamshack/templates/cache-configmap.yaml",
+    "line": 25,
+    "body": "nit: `/helm/AGENTS.md` asks to `{{- if }}`-guard keys whose default lives in code and default them to `null` in `values.yaml`. Here `24h` is set in both `LoadCacheConfigV2` and `values.yaml`. Also, an override of `expireAfter: null` renders `expireAfter: \"\"`, which viper can't parse as a duration, so the cache fails to start.\n\nIf you guard it, note that `if` treats `0` as unset, so `0` would no longer turn expiry off."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "go/clamshack/pkg/cache/store.go",
+    "line": 485,
+    "body": "nit: the mark is now set before the entry is validated. Requests that are never served (ErrHitBudget 503s, decrypt failures, stat errors) still refresh recency for both LRU and expiry. Before this PR the mark was set only after a successful open.\n\nSuggest: mark early only to hold off expiry, or clear the mark on the error paths."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "go/clamshack/pkg/cache/store.go",
+    "line": 1150,
+    "body": "nit: a kept mark is retried every `atimeFlushInterval` (30s). So a single file whose `Chtimes` keeps returning EIO adds a fault every 30s and fences the pod in about a minute (3 inside 10 minutes). Before, these errors were ignored. That's arguably correct for a disk returning EIO, but it's a behaviour change worth a line in `ClamshackCacheDiskFenced.md`, which currently lists only fills, hits and the expiry pass as fault sources."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "comments",
+    "path": "go/clamshack/pkg/cache/store.go",
+    "line": 1253,
+    "body": "nit: the summary says when the pass was capped but not how many removals it attempted, and the 10,000 cap isn't configurable. Logging `attempts` would show how far behind expiry is when it is capped. Neither matters at the 1h/10k defaults."
+  },
+  {
+    "repo": "baseten",
+    "pr": 45599,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "LGTM, thanks for the fixes. Two non-blocking nits inline."
+  },
+  {
+    "repo": "baseten",
+    "pr": 44798,
+    "type": "comments",
+    "path": "rust/bdn/src/hotload/daemon.rs",
+    "line": null,
+    "body": "Fixed in [6b4ac334](https://github.com/basetenlabs/baseten/commit/6b4ac33456c7f4dffd5847954e6a30e8aba23fb0): after the removals hotloadd sends `BARRIER=1` with a pipe end (as `sd_notify_barrier` does) and waits up to 5 s for systemd to close it before the stale-socket probe runs. The listener test now keeps a store-side duplicate open until the fake systemd processes the removal. #44255 waits the same way where it forgets an unusable stored listener ([b947b5c1](https://github.com/basetenlabs/baseten/commit/b947b5c182746ce5825ddd2542a87dcb12cf0385))."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": 476,
+    "body": "The last attempt in an attach can be cut off partway through a move. `_attempt_timeout` limits each attempt's read timeout to the time left (with a 1 ms floor in `_remaining`), but the daemon waits on the move itself before it answers SWAP_IN_FLIGHT. A retry that starts a few seconds before the deadline hits the client's read timeout first. Because a POST attach isn't idempotent, the caller gets `HotLoadTimeoutError` with the \"may have been abandoned\" hint instead of SWAP_IN_FLIGHT, and the daemon sees the client disconnect while the move is still running. In #14 every attempt got the full timeout.\n\nSuggestion: if the time left is shorter than the daemon's in-flight wait, don't send the attempt and raise the last SWAP_IN_FLIGHT. The async loop has the same issue.\n\nRelated question: can the daemon answer a DELETE with SWAP_IN_FLIGHT? `_waits_out` needs a deadline, and detach never passes one, so detach now gives up after `max_retries` (about 0.2 s). #14 kept waiting for up to `request_timeout_sec`. If the daemon never does that, ignore this part."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "Calls without a deadline (`list_attachments`, `get_attachment`, `detach`) now follow the daemon's `retry_after_sec` or Retry-After for up to `request_timeout_sec` per retry, because `_out_of_time` only bounds calls that have a deadline. If the daemon sends Retry-After: 86400 on a GET, the client sleeps 600 s, retries, and sleeps 600 s again, about 20 minutes for a read whose attempts are bounded at 10 s. `test_the_daemons_wait_is_capped_at_the_request_timeout` currently asserts that detach sleeps the full 600 s.\n\nSuggestion: for calls without a deadline, cap the pause at that call's own timeout (`_LOOKUP_TIMEOUT_SEC` for reads), or give reads and detach a deadline too."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "If the mount dies after the POST returns COMMITTING, the GET returns the attachment as `FAILED` with no `write` block. `_commit_outcome` treats a missing `write` as still running, so `commit()` polls for the full timeout (600 s by default) and then raises `HotLoadCommitTimeoutError`. The resume pattern in the README then waits another 600 s. Could the poll check the attachment's `state` and raise right away when it is `FAILED`?"
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "Question: can a second commit start on the same attachment while one is still running, or after one has timed out? Nothing here ties the `write` block to this call's idempotency key. If commit A (tags `[epoch-5]`) times out and commit B (`[epoch-6]`) starts before A is resumed, resuming A with its key could return B's digest and tags. The same could happen with two threads committing at once.\n\nIf the daemon rules that out, ignore this. If not, a cheap guard is to check that `committed.tags` includes the requested tags. A stronger one is for the daemon to report which key the `write` block belongs to."
+  }
+]

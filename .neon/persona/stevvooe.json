@@ -1,0 +1,306 @@
+[
+  {
+    "repo": "baseten",
+    "pr": 52239,
+    "type": "comments",
+    "path": "rust/bdn/src/bin/chowder_mountd_linux.rs",
+    "line": null,
+    "body": "Fixed in 42fb63b85e735166fdaae4ce713dbf20943f4f5e. Each retry now gets the full 600 s start timeout, the same as the first attempt, which covers a 300 s RESOLVE. There is no regression test, because it would need an agent outage of over 10 minutes."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52158,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. `mdn-csi:lint` fails on `completion.go:110` (`unconvert`). `stat.Nlink < 2` fixes it."
+  },
+  {
+    "repo": "baseten",
+    "pr": 52140,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "What blocks: the commit lane. `CommitLane.turn` is held from the snapshot load through the head write (`handlers.rs:938` to `:1179`), across every origin call and up to 16 CAS rounds. We don't hold a lock across I/O. A slow origin call stalls every merging commit on the volume behind it, and the turn is one more thing to get right on cancel. A single commit task per volume on a bounded queue gives the same batching: writers enqueue their delta and wait for the answer, and the task owns the load, the merge and the head write.\n\n`validate_merging_commit` (`domain.rs:3362`) is a second validator beside `validate_manifest_graph`, with its own tree loader and its own 1 GiB cap. Can the one-pass walk become how `validate_manifest_graph` runs, so there is one validator to keep right?\n\n`CANNERY_AUTO_MERGE_ENABLED` and the commit field are two gates, and the commit field already makes this opt-in. If the replica flag is for the rollout, say when it goes away."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51635,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. The deficit fix is right: growth pays down the deficit before it adds permits, so in-flight drains to the cut limit."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51380,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. Mounting Hot Load on frontends and workers alike is the simpler shape. Both kinds now carry the same grants and cache opt-in, so a token that a worker can use a frontend can use, and the chart no longer needs its own copy of bdn-csi's publish check."
+  },
+  {
+    "repo": "baseten",
+    "pr": 51306,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. Read-only mounts now take the path writable mounts already had, so a daemon never leaves its mount unserved for an agent outage. The bdn-csi side covers the rollout itself, where daemons of the old build still hand off: the reload waits for the mount units to settle and for the agent, and it is bounded. The test reproduces the incident, reload included."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli.rs",
+    "line": 2557,
+    "body": "Fixed in 52ef62cbbca7ae513789b29a643faeb24cea7153, on the server. A commit that names no policy now sets the one its session carries, so a resumed push leaves the volume encrypted and every writer gets the same result. A handler test covers it."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli/pull_v3.rs",
+    "line": 227,
+    "body": "Fixed in 52ef62cbbca7ae513789b29a643faeb24cea7153. The reader refuses a chunk or slab reference above `MAX_OBJECT_SIZE` before the fetch sizes a buffer from it, on all three fetch paths."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli/push_v3.rs",
+    "line": 819,
+    "body": "Fixed in 52ef62cbbca7ae513789b29a643faeb24cea7153. After the content uploads, the push checks that every member of a hardlink group is still one inode, and fails with \"was replaced during push\" when one is not, as it does for any replaced file."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli/pull_v3.rs",
+    "line": 384,
+    "body": "Fixed in 52ef62cbbca7ae513789b29a643faeb24cea7153. The pull refuses a tree in which two files name one slab with different sizes."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli/push_v3.rs",
+    "line": null,
+    "body": "Fixed in 52ef62cbbca7ae513789b29a643faeb24cea7153. Slab reuse sums a slab's live bytes once per slab."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50999,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/cli/pull_v3.rs",
+    "line": 634,
+    "body": "Fixed in 52ef62cbbca7ae513789b29a643faeb24cea7153. Pull and push drain finished chunk tasks while scheduling, so the first failure stops the file. No stub test for the early stop yet."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50501,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": null,
+    "body": "Fixed in 93a80678091. The scan keeps every BLAKE3 entry of a segment that has an entry of another algorithm, and logs the segment as invalid. It also keeps the digests it can read from a segment that does not parse. Upload validation is unchanged. The payload scan has a test for both cases, with the segment stored by a chunk PUT."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50501,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": 3635,
+    "body": "Fixed in 93a80678091. A shard enters the walked set only after its read finds it valid. An object read by the wrong kind is remembered by digest and kind for that version, so it is still read where a record names it by its own kind."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50501,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": null,
+    "body": "Fixed in 93a80678091. The scan reads the digests of a segment that fails its checks, including one that does not parse, so its chunks stay reachable. The strict parser is unchanged for uploads, commits and readers."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50501,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/handlers.rs",
+    "line": 632,
+    "body": "Fixed in 93a80678091. The commit request counter and the commit duration histogram now record refused and error commits with the manifest schema as a label, so a commit that the encryption policy refuses is counted."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50501,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/records_v3.rs",
+    "line": null,
+    "body": "Fixed in 93a80678091. Each reference of a line is decoded on its own, and a chunk is skipped only when its size decodes as zero."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50501,
+    "type": "comments",
+    "path": "rust/bdn/src/cannery/domain.rs",
+    "line": null,
+    "body": "GC owns this, and it is the same in every manifest version: between an upload and its commit, nothing committed names the object, so the active upload session has to hold it. That is the design for the delete phase. The scan does not read sessions yet, and it deletes nothing, so today the gap only inflates the candidate count. This PR does not change it."
+  },
+  {
+    "repo": "baseten",
+    "pr": 50076,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. Filling the policy from the record at response time keeps one source for it, and the journal stays unchanged."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 30,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. A warning is the right weight here: the attachment is usable, and the caller can read `update_policy` to decide what to do."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 28,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. The shape of `CustomRelease` is small and reads well: `check`, `release`, `restore`.\n\nOne fix before merge: `custom_release_path` rejects only `<locals>`. A class built by a factory, or bound in its module under another name, passes and gets a path that `load_custom_release` cannot resolve later in the API server. Make the check the import itself: call `load_custom_release(path)` in `custom_release_path` and require that it returns `release`. That replaces the `<locals>` case and makes \"refuses a class it could not import\" true as written."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 27,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. Start and stop are bounded, and the CUDA check reads well.\n\n+1 to Xiaoqian's comment at `_standby.py:218`. `start()` documents `SnapshotError`, so the bare `raise` there should wrap. With that in, this is good to land."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 24,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. The argument, its values and the validation line up with what the daemon accepts, and omitting the field when unset keeps existing callers unchanged.\n\nOne question for a follow-up, since it needs a daemon change first: a daemon that predates `update_policy` ignores the field, so `attach(..., update_policy=\"watch\")` comes back as an ordinary pinned attachment and the caller cannot tell. Should the attachment report its policy, so the client can raise when it asked for `watch` and did not get it?"
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 23,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "The launch callback looks right to me: it runs after warmup, and a hook server that fails to start takes SGLang down with it.\n\nOne block. The gRPC refusal in `_sglang.py` is gated on `hasattr(config, \"smg_grpc_mode\")`. SGLang 1.0.0 no longer references `smg_grpc_mode` in `http_server.py`, and it still starts the native gRPC listener when `--grpc-port` or `SGLANG_GRPC_PORT` is set. On 1.0.0 the check is skipped, so gRPC requests pass the admission gate and a pause would cut them off. Could the check key on the port being set whenever the listener exists, and could 1.0.0 join the tested versions? I read this from the upstream tags and did not run it."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 23,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "Approving. The gRPC refusal now applies on every SGLang version, which was the block. This needs a rebase now that the vLLM PR is in."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 20,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "LGTM. The second cache check under the mint lock is the part that matters, and the test pins the case down."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 18,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "The two classes read well. `HookServer` for `load()` and `AsyncHookServer` on the caller's loop is the same split the Hot Load clients have, and the tests driving a real socket is the right level.\n\nA few things before the release:\n\n- The protocol goes public here with no version: the routes are `/snapshot/ready`, `/snapshot/pause` and `/snapshot/resume`. Once this is in customer images, the caller can't tell which contract a model speaks. Could these be `/v1/snapshot/\u2026`, the way the Hot Load routes are `/v1/hotload/\u2026`? It would also help to state the compatibility rule in the docstring (unknown route is 404, unknown headers and bodies are ignored).\n- When `SNAPSHOT_SERVER_SOCKET` is unset the SDK logs that snapshots are off and does nothing. Does a truss model with `gpu_snapshot.enabled: true` get that variable today? If not, the README example captures without the hooks, and the log line says snapshots are off when they are on. Either the README names what else is needed, or the message says the socket variable is unset.\n- Could the docs give the time limits for `pause` and `resume`, and say what happens to the container when a hook runs over or raises? A `resume` that reloads weights is the likely first case.\n\nSmaller: `close()` in a forked child waits forever on a loop whose thread doesn't exist there. Remembering the pid in `start()` would cover it. And the title still says `register()`."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 18,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "All four are in: the versioned routes with the compatibility rule in the docstring, the socket prerequisites in the README, the time limits, and the fork guard on `close()`. Thanks for the table of limits, that is the part a model author will read first."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "Done in ed54121c519f96e03268cf6beacbc66e5f86e007. The signatures carry the `Literal` types now, so there is nothing private to reference."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_models.py",
+    "line": 27,
+    "body": "Leaving these spelled out. The values are the daemon's wire strings, and `AttachmentState` next to them is written the same way."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "README.md",
+    "line": 76,
+    "body": "Agreed on the direction. Hosted API docs are a separate change, and I will trim this section when they exist."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": 476,
+    "body": "Fixed in 604723a811c3846e777304d53b5be715001f61d5. The daemon answers a move's later asks at once, so the client now asks once a second, and an attempt that times out after that raises the last SWAP_IN_FLIGHT with the timeout as its cause. DELETE never answers SWAP_IN_FLIGHT, so detach is unchanged. I did not hardcode the daemon's wait because it is configurable."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "Fixed in 604723a811c3846e777304d53b5be715001f61d5. A pause is capped at the call's own attempt timeout, so a read sleeps at most 10 s. Detach keeps the request timeout as its cap."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "Fixed in 604723a811c3846e777304d53b5be715001f61d5. The wait raises `HotLoadCommitError` when the attachment is FAILED with no `write` block, and the error carries the idempotency key."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 16,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "Confirmed, and it is a daemon defect: a replayed key answers with the mount's latest commit. A second commit during a running one is refused with COMMIT_IN_FLIGHT. As of 604723a811c3846e777304d53b5be715001f61d5 the client raises when the committed tags lack a requested tag. Equal or empty tags still cannot be told apart, and the docs say so. The daemon side is reported separately."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 14,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "The docs are right and overdue, and the wait belongs in the client: the daemon's contract is that the same request answers once the move is done, and only the client holds the idempotency key. The request timeout is the right bound. Approved.\n\nOne note: the wait can run to almost twice the request timeout, because the deadline is checked before the next request and that request gets the full timeout again. I'll fold this into the per-call deadline in #16, so nothing to change here."
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 1,
+    "type": "comments",
+    "path": "baseten/bdn/hotload/_client.py",
+    "line": null,
+    "body": "Should this be list_attachments? Same for get/etc.?"
+  },
+  {
+    "repo": "baseten-bdn",
+    "pr": 1,
+    "type": "reviews",
+    "path": "",
+    "line": "",
+    "body": "A few nits but looks good."
+  }
+]

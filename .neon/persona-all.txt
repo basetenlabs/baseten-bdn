@@ -1,0 +1,100 @@
+=== persona-51602
+**Reviewer patterns**
+- **kamh04**: cross-version/legacy data compatibility (`#51602`, `#46048` wire/log/metadb schema breaks); multi-writer races & merge loss (`#51602` `_records`, `#50999` concurrent `--no-encrypt`); bounded waits & retry/failure classification (`#51379`, `#50525`, `baseten-bdn#16` `FAILED` poll & `Retry-After`); persisted state & downstream parsers (`#51602` stale cache caps, warning prefix, drained signals).
+- **stevvooe**: wire/protocol precision & forward compatibility (`baseten-bdn#18` versioned routes, `#19` real-writer fixtures/`extra="forbid"`, `#24` echoed policy); single source of truth & no locks across I/O (`#52140`); precondition verification & exact deadline bounds (`baseten-bdn#28`, `#14`).
+- **Third lens**: shared-hostPath multi-pod isolation, multinode `mpirun` stdout interleaving, and dead diagnostics under runtime defaults.
+
+**Findings (all reproduced via `./.neon/persona/repro_findings.py`)**
+1. **High [kamh04]** `src/common/bdn_hotload.py:551-555`: `commit()` ignores `attachment["state"] == "FAILED"` when `write` is omitted (real `hotloadd` on dead mount, `node_api.rs:3973-3994`; exact `baseten-bdn#16` bug). A mount crash mid-commit polls 180 s until `COMMIT_TIMEOUT`, keeps `commit_in_flight=True` (`autotune_seeds.py:1694-1805`), and forces an unseeded restart (`b10_supervisor.py:154-157`).
+2. **High [stevvooe/kamh04]** `src/common/autotune_seeds.py:624-699`, `src/common/bdn_hotload.py:358,423`: Startup mount never retries `HotloadRetryableError`, contradicting `README.md:147` ("30 s total across connect and retries"). One `503 SOURCE_UNAVAILABLE` during a `bdn-agent` rollout fails open immediately, causing cold autotune and failing `autotune_seed_check.py`.
+3. **High [kamh04]** `src/common/autotune_seeds.py:1721-1727`: `REF_MOVED` retry calls bare `unmount_by_id` once instead of `_best_effort_unmount`. Because attempt 0 wrote dirty files, `hotloadd` returns `409 DISCARD_INCOMPLETE` (`HOTLOAD-API.md:31`), aborting the retry and dropping tuned seeds.
+4. **Medium [Third/kamh04]** `src/common/autotune_seeds.py:972-992`, `src/b10_supervisor.py:48-50,513`: `min_mtime_ns` leaks another pod's seeds on shared hostPath `/root/.cache` (Pod B writes after Pod A starts → Pod A publishes Pod B's seed) and short-circuits before line 983, making `missing_sidecars`/invalid-sidecar logs unreachable under `b10_supervisor.py`.
+5. **Medium [Third]** `bin/autotune_seed_check.py:272-275`, `src/engine/sglang/multinode_follower.py:57`: `mpirun` interleaves follower stdout into the leader's log (`tray_log_relay.py:4-6`); a late follower `AUTOTUNE_SEEDS active:` runs `st.reset()`, masking a leader mount warning (false pass) or erasing leader `LOOKUP` lines (false pending/fail).
+6. **Low-Medium [kamh04/stevvooe]** `bin/autotune_seed_check.py:165-177`: `seed_volume()` ignores `volumes`/`tags` on `bdn.access`, passing narrowed grants for unrelated volumes in CI. `autotune_seeds.py:82-89` also omits write-only fallbacks (`POD_WRITE_BUFFER_LIMIT`, `SOURCE_UNSUPPORTED`, `AGENT_PREDATES_CLAIMS`), and `_best_effort_unmount` (`:1299-1314`) ignores `retry_delay_s`.
+
+**Checked clean**
+- Legacy `<seed_key>.json` fallback; first-attempt + `REF_MOVED` per-namespace `_records` merging; `WRITE-BACK WARNING` prefix separation; `SIGHUP`/`SIGUSR1` handling in `_env_or_errors`/`spawn`; JSON size/depth/tactic checks and multi-rank gloo rollback in `flashinfer_autotune_seed_fail_open.patch`; `_DeadlineSocket` wall-clock deadline; `config_sha7` embedded-seed stripping.
+
+[neon session ses_d62a9e6c8ffeBCeWxJ4v06GrCa | 382676 in / 63696 out tokens | $3.964 | log /root/.cache/neon/20261222-023954-2434581.jsonl]
+DONE
+=== persona-51831
+### Reviewer patterns
+- **kamh04:** mixed-version/rollback compatibility (#45680, #46048, #51602); stale cache/precedence drift (#51102, #51602); downstream log/error contracts (#51602, #46048); multi-writer races & leaked state (#51602, #50999, #45153).
+- **stevvooe:** schema evolution (`deny_unknown_fields`/versioning, #44832, baseten-bdn#19/#18); rollout prerequisites/defaults/kill-switches (#44832, #51308, #52140); crash/ownership atomicity & bounds (#44832, #46325, baseten-bdn#26); real-wire tests (baseten-bdn#19, #46856).
+- **3rd reviewer:** least-privilege blast radius, multi-org CI inheritance, cross-model tag contention.
+
+### Findings (ranked by severity)
+1. **High — MPCI & Compose overlays inherit `bdn` + `B10_AUTOTUNE_SEED_VOLUME`** *(kamh04/stevvooe; repro `.neon/persona/test_repro.py:test_1`)*: Five continuous MPCI overlays (`deploy/mpci/sgl-*.yaml`, `patch: {}`) and `node-tests/sgl-agg-dsv41_flash.yaml` inherit both (`deploy_adapter.py:466-484`). Release notes name only Model API org: on MPCI org, missing `ORG_ENABLE_BDN_HOTLOAD` fails push 400 (`bdn_config.py:217`); enabling `ORG_ENABLE_BDN_HOTLOAD_WRITABLE` lets unmerged PR lanes (`model
+2. **High — Couples CPU `frontend` + GPU `worker` across 12+ planes to `bdn-csi` write/CRD support; inaccurate read-only note** *(kamh04/stevvooe; repro `helm template`, `test_2`)*: `_service_helpers.tpl:867,980-1001` mounts `bdn.csi.baseten.co` (`capabilities:["read","write"]`, `nodePublishSecretRef`) on both `frontend` and `worker`, requiring `CanneryTokenRequest` CRD (`cannery_tokens.py:131`). Any `resource-profiles.yaml` plane lacking CPU-node `bdn-csi`, write-capable `bdn-csi`, or `system
+3. **Medium — Single shared `:latest` causes cold-boot `CLAIM_HELD->404` & 3-writer `REF_MOVED` drops** *(kamh04; repro `test_2`, `test_3`)*: On missing `:latest`, `kimi-k31` 1P1D or `replicas>=2` gives Pod 1 `claim_key=latest` (`HOTLOAD-API.md:93,114`); Pod 2 hits `409 CLAIM_HELD`->read-only (`autotune_seeds.py:86,665`)->`404`, starting unseeded without writing decode seeds. With 3+ concurrent writers across 7 models, writer 3 exhausts the 1-retry cap (`autotune_seeds.py:1657,1708`) and drops
+4. **Medium — Un-narrowed `autotune` write grant on public `frontend` pods** *(3rd reviewer/stevvooe)*: Omitting `volumes:[flashinfer-seeds]`, `tags:[latest]` (`bdn_config.py:72,232`) gives every `frontend`/`worker` write access to all of `autotune` and cross-model poisoning blast radius.
+5. **Low — Pre-#51602 rollback loses embedded seeds & fails check** *(kamh04; repro `test_4`)*: `deploy_adapter.py:256` skips Drydock embedding; `autotune_seed_check.py:457` flags older images' `/opt/sglang/autotune_seed`; `mapi-deploy.yml:303-399` still pulls/warns on unused tags.
+
+### Checked clean
+- `grants:[pull,push]` matches `base_model_deployer.py:121-128` (`tag` is no-op).
+- All 7 configs use `gpuTRTImage: green`, no `SGLANG_CACHE_DIR` override; golden/config/plan/matrix tests pass.
+
+[neon session ses_d62a9e689ffeSW2oD2d5lxrbjc | 1168247 in / 84040 out tokens | $7.694 | log /root/.cache/neon/20261222-023954-2434583.jsonl]
+DONE
+=== persona-51942
+**Reviewer patterns**
+- **kamh04**: mixed-version/rollback compat (#46048, #51602, #45680); stale restart state (#51602, #44832); concurrent writers/lost updates (#51602, #50999); deadline/shutdown budgets (#51379, #50525, bdn#16); retryability (#46048); downstream log/precedence coupling (#51602, #51102).
+- **stevvooe**: wire/schema forward-compat (bdn#19, bdn#18); real-contract vs self-referential fakes (bdn#19); lock scope/single validator (#52140); timeout/retry bounds (bdn#14, #52239); lifecycle/fork safety (bdn#18).
+
+**Findings** (all reproduced in `.neon/persona/test_repro_findings.py`, 5/5 passed)
+
+1. **[HIGH · kamh04] `FAILED` attachment permanently strands pod unseeded.** A timed-out attach leaves `state="FAILED"` holding `autotune-seeds` (`_models.py:13-16`). Without late cleanup, every restart hits `409 TARGET_IN_USE`; `_shared.py:644-647,743` (`_matching_ready`) skips non-`READY` attachments and re-raises, so `autotune_seeds.py:435-441` boots unseeded forever (#51602 detached owned `FAILED` targets). (`test_f1_...`)
+2. **[HIGH · kamh04] In-place writable reuse silently drops uncommitted tactics.** Boot 1 writes tactic T1, then commit and unmount fail, leaving dirty files on `autotune-seeds`. On restart, `_shared.py:648-650` reuses the mount without re-seeding `:latest`; `autotune_seeds.py:1263,1302` diffs Boot 2's cache against Boot 1's uncommitted file, sees equality, skips `:commit`, and detaches—discarding T1. (`test_f2_...`)
+3. **[MED-HIGH · kamh04/stevvooe] Unmount drops retryable `DISCARD_INCOMPLETE` / `UNAVAILABLE` early.** `HOTLOAD-API.md:243` marks both retryable on `DELETE`, but `_shared.py:772` retries only `COMMIT_IN_FLIGHT`. `DISCARD_INCOMPLETE` aborts after ~0.2 s despite a 5–30 s budget, leaking the mount (feeding #2) and breaking `REF_MOVED` recovery; `test_autotune_seed_volume.py:328` only fakes `COMMIT_IN_FLIGHT`. (`test_f3_...`)
+4. **[MEDIUM · kamh04/stevvooe] `501 SOURCE_UNSUPPORTED` fails leaders; `AGENT_PREDATES_COMMIT_GUARD` wastes retries.** Writable attach on a `manifest.v3` volume returns `501 SOURCE_UNSUPPORTED` (`HOTLOAD-API.md:687`), absent from `_shared.py:45` and `autotune_seeds.py:81`, leaving leaders unseeded while followers read fine. `AGENT_PREDATES_COMMIT_GUARD` isn't in `_shared.py:45`'s `stop_on_codes`, so `_client.py:646-660` retries doomed writable `POST`s when `retry_after_sec < timeout_s`. (`test
+5. **[LOW-MED · 3rd reviewer] Failed `unmount_autotune_seed_volume` closes owned client.** `autotune_seeds.py:1042-1044` closes `mount.client` unconditionally in `finally:`, breaking `SharedVolume.close()`'s retry contract (`_shared.py:416`) with `RuntimeError`. (`test_f5_...`)
+
+**Checked clean:** `autotune_seed_check.py` log regexes; `commit_timeout_s=180` overriding `request_timeout_sec=30`; `HTTP_PROXY` ignored by `httpx.Client(transport=HTTPTransport(uds=...))`; `baseten_bdn_snapshot` SGLang plugin entry point (no-op unless `_BASETEN_BDN_SNAPSHOT_RELEASE` set); `bdn_hotload.py`/`LoraStore` compat.
+
+[neon session ses_d62a9e694ffeWt1ewf7pVQ56iC | 344252 in / 54332 out tokens | $2.679 | log /root/.cache/neon/20261222-023954-2434585.jsonl]
+DONE
+=== persona-51989
+### Reviewer Patterns
+- **kamh04:** prod/live-data & rollback compat (`#51602`, `#46048`, `#45680`), multi-writer merges (`#51602`, `#50999`), downstream log/CI parsers (`#51602`), persisted-state budgets (`#51602`, `#50525`), signals/shutdown/deadline math (`#51602`, `#51379`, `bdn#16`), cross-component precedence (`#51102`, `#45680`).
+- **stevvooe:** single source of truth & removal dates (`#52140`, `#50776`, `#51308`), cross-repo/upstream caller drift (`#51296`, `bdn#22/#23`), wire/schema compat (`bdn#19/#24`), locks-across-I/O & cleanup ownership (`#52140`, `#50781`, `bdn#26`), error/timer fidelity & real-contract tests (`#52224`, `#51294`, `#51344`).
+- **3rd reviewer:** in-flight workflow snapshots and half-retired CLI/test seams.
+
+### Findings (verified by `.neon/persona/test_persona_findings.py`, 3/3 passed)
+
+1. **[P0 — stevvooe, kamh04] Removing `autotune-seeds` from `.github/workflows/mapi-deploy.yml:47-65` breaks every Drydock MAPI release (HTTP 422).**
+   `basetenlabs/basevibe` `apps/drydock/src/processes/mapi-release.json:467-485` unconditionally sends `"autotune-seeds": "{{params.autotuneSeeds}}"` (even `""`, pinned in `mapi-release.test.ts:360-361`) via `adapters/github.ts:124-125` to `mapi-deploy.yml@master`. GitHub rejects undeclared `workflow_dispatch` inputs with 422. Disabling Drydock's harvest step does not touch `mapi-release.json`, and in-flight releases snapshot the old definition. Keep `autotune-seeds` as an ignored optional input
+
+2. **[P1 — kamh04, stevvooe] Deleting `.github/workflows/mapi-autotune-seed-publish.yml` "in the same window" causes 404s and tracked cases.**
+   `basevibe` `mp-continuous.json:131` + `mp-continuous.ts:255-262` dispatches it at `master` (`tracked: true`) per SGLang lane. Deploy the `basevibe` removal and drain in-flight `mp-continuous` runs *before* merging #51989.
+
+3. **[P2 — kamh04, 3rd] Silent unseeded boot + ~340 KiB env leak on cloned/re-imaged deployments carrying `B10_AUTOTUNE_SEEDS_*`.**
+   `bin/deploy_adapter.py:136` assumes live deployments may still carry `B10_AUTOTUNE_SEEDS_*`, yet `bin/mcm_deployment.py:2847-2860` (`from_deployment` + `--image`) copies them verbatim, `src/b10_supervisor.py:144-156` / `src/engine/sglang/multinode_follower.py:53` neither unpack, strip, nor warn, and `bin/autotune_seed_check.py:394-414` exits 0 (`not mounted`). Strip on re-imaged clones or warn+strip in supervisor, and set a removal condition for `strip_embedded_autotune_seeds`.
+
+4. **[P3 — stevvooe, 3rd] Dead workflow-only code & stale notice.**
+   `bin/harvest_autotune_seeds.py:72-200,489-507,652-682,728-761` keeps ~200 lines of `mapi-autotune-seed-publish.yml`-only code (`config_expects_autotune`, `add_base_seeds`, `--skip-without-autotune`, `GITHUB_OUTPUT`) with zero callers. `bin/autotune_seed_check.py:382` reports `SGLANG_FLASHINFER_AUTOTUNE_SEED_DIR unset` (omitting `B10_AUTOTUNE_SEED_VOLUME`); `:539` `--not-mounted-reason` is unused.
+
+### Checked Clean
+Hot Load mount/write-back lifecycle, supervisor signal handling, multi-writer merges, `ACTIVE_LINE`/`WARNING_LINE` log-parser parity (`bin/autotune_seed_check.py:37-40`), `config_sha7` hash invariance, ruff/pyright, and 1,205 unit tests.
+
+[neon session ses_d62a9e685ffeVOCcUeERg5zpnB | 391974 in / 53203 out tokens | $3.383 | log /root/.cache/neon/20261222-023954-2434587.jsonl]
+DONE
+=== persona-33
+### Reviewer Patterns (kamh04 & stevvooe across ~15 PRs each + baseten#51602)
+- **kamh04:** Prod-data/mixed-rollout compatibility (#51602 quant seeds, #46048 wire/log/rollback), multi-writer lost updates (#51602 `_records`, #50999 policy), shutdown/deadline budgets (#51379 flush>grace, #50525 100s close), persisted state/signals (#51602 SIGHUP, stale cache), downstream log parsers (#51602 seed check).
+- **stevvooe:** Locking across I/O (#52140 CommitLane), fork safety (bdn#18 `HookServer.close`), wire-contract degradation (bdn#24 watch, bdn#16 replay), API honesty (bdn#28 `CustomRelease`, bdn#27 wrap), deadline overruns (bdn#14 2× timeout), duplicate validators (#52140).
+
+### Findings (reproduced in `.neon/persona/test_repro.py`, 7/7 passing)
+1. **[High · Kamal/Steven] 1 ms final commit poll (`_client.py:575-584,844-852,1072-1088`).** At `time.monotonic()>=deadline` (`final=True`), `_await_commit` passes `check_deadline=False` but still passes `deadline`, so `_attempt_timeout` floors `connect`/`read` to `0.001 s`. Any real daemon taking >1 ms hits `ReadTimeout` -> `HotLoadCommitTimeoutError` despite already being `COMMITTED` (`test_repro_1`; missed by `MockTransport`).
+2. **[High · Kamal/Steven] Pull-only fallback/`writable=False` hijacks foreign RO mounts (`_shared.py:612-627,630-642`).** With another owner's watched `:v1` RO mount on `target`, `open(":v2")` on a pull-only pod (`403`->`read`) omits `update_policy`; per `_client.py:18-20` the daemon moves `:v1`->`:v2` in place (dropping `watch`), `_open_attachment` sets `owns=True`, and `close()` detaches it (`test_repro_3`).
+3. **[High · Kamal] Failed/timed-out attaches wedge `target` (`_shared.py:533-545,715-730`).** `HotLoadAttachError` caps cleanup at `min(deadline, now+2s)` (unlike `_cleanup_if_closed:495`), skipping detach past deadline and dropping `on_error`/`cancel`; timeout adoption probes once and ignores `FAILED` records, wedging future `open()` on `TARGET_IN_USE` (`test_repro_4`). On `REF_MOVED` cancel, a late-created writable mount leaks with `_detached=True`.
+4. **[Med · Steven/Kamal] `_send_bounded`/`_async_send_bounded` run ~2× deadline (`_client.py:982-1035`).** `iter_bytes()` reuses the initial read timeout and checks `deadline` only after a chunk; late headers + stalled body blocks `~1.75×` timeout (`test_repro_2`). Ignores `cancel` mid-stream.
+5. **[Med · Kamal/3rd] Deferred close drops budget/cancel; `COMMIT_IN_FLIGHT` double-retries (`_shared.py:440-465,485-504,767`).** Reentrant/timed-out `close()` hands off to `_cleanup_if_closed`'s fixed 2 s without `cancel` (fails detach if commit settles >2 s). `_detach` lacks `stop_on_codes={"COMMIT_IN_FLIGHT"}`, hammering `DELETE` at `retry_interval_sec` when `retryable=True` (`test_repro_5`).
+6. **[Low · Steven/3rd] Fork unsafe (`_shared.py:406`, `test_repro_6`) & digest mismatch (`_shared.py:818-832`, `test_repro_7`).** Forked child's `close()` detaches parent's live mount (unlike `snapshot/_hooks.py:245`); `_canonical_source` doesn't normalize optional `b3:` vs `volumes/_ref.py:210`.
+
+### Checked Clean
+NaN/non-positive/string-`tags` validation; `_OPEN_TOKEN` guard; gzip header stripping; `hotload`-only imports; `watch` warning stacklevel; `owns` invariant on writable mounts.
+
+[neon session ses_d62a9e67dffeoHfGBxqZ82UOLA | 218691 in / 68405 out tokens | $2.126 | log /root/.cache/neon/20261222-023954-2434589.jsonl]
+DONE
+
+[exited with code 0]

@@ -1,0 +1,19 @@
+Standalone SDK repo (`baseten-bdn`; no monorepo deploy/SGLang/log-parser files in-tree). Verified via code audit and scratch tests in `.neon/audit-prod/`.
+
+### Ranked Real Problems
+
+1. **Final commit poll uses 1ms socket timeout** (`_client.py:575-584,844-852,1086-1088`): At `t >= deadline`, `_await_commit` sets `final=True` (`check_deadline=False`) to run one last `GET`, but `_attempt_timeout` still clamps read/connect timeouts to `_remaining(deadline)=0.001s`. Missed by `MockTransport`; over a real Unix socket (`test_final_poll_1ms_timeout_fails_on_real_unix_socket`), a 10ms `COMMITTED` reply raises `HotLoadCommitTimeoutError` (sync & async).
+2. **Abandoned `FAILED` attachment permanently wedges `target`** (`_shared.py:643-646,721-730,733-746`): Per `_models.py:13-16`, a timed-out/interrupted attach leaves a `FAILED` record holding `target`. Neither timeout adoption nor `TARGET_IN_USE` detaches a matching `FAILED` record, so every later `SharedVolume.open()` fails with `TARGET_IN_USE` until pod restart (`test_abandoned_failed_attachment_wedges_target_permanently`).
+3. **`COMMIT_IN_FLIGHT` with `retryable=True` bypasses detach backoff** (`_shared.py:767,774-785`; `_client.py:531-533,646-659`): `_detach` omits `stop_on_codes={"COMMIT_IN_FLIGHT"}`, so `_request` hijacks the first `max_retries` attempts using `retry_interval_sec`—ignoring `poll_interval_sec` and `_MIN_DETACH_RETRY_SEC` (`test_commit_in_flight_retryable_true_bypasses_detach_backoff`).
+4. **RO fallback after `403`/`CLAIM_HELD` steals ownership & drops `watch`** (`_shared.py:617-627,630-642`): Per `_client.py:18-20`, read `POST` on an existing unfiltered RO mount moves it in place (`202`), omitting `update_policy` (dropping `"watch"`) and setting `owns=True` so `close()` detaches another component's mount (`test_fallback_read_only_moves_existing_ro_attachment_and_detaches_on_close`).
+5. **Supervisor-thread cancel gaps** (`_shared.py:156,485-498,719`; `_client.py:982-1007`): `SharedVolume.open()` lacks `cancel`; `_cleanup_if_closed` omits `cancel` (blocks 2s on `COMMIT_IN_FLIGHT` after cancelled commit + timed-out `close()`, `test_cleanup_if_closed_ignores_cancel_and_blocks_2s`); `_send_bounded` ignores `cancel` mid-read.
+6. **Minor**: No `AsyncSharedVolume` (`hotload/__init__.py`); `_retry_pause` caps `retry_after_sec` at `options.request_timeout_sec` instead of `timeout_sec` (`_client.py:1310-1312`).
+
+### Checked and Found Fine
+
+- **Daemon restart with pooled `HotLoadClient`**: `httpcore` evicts closed UDS keep-alive sockets; `DELETE`/`POST` succeed (`test_real_daemon_restart_stale_keepalive_on_close_and_open`); commit polling survives transient disconnects (`_client.py:1244`).
+- **Many replicas**: Cold `CLAIM_HELD` falls back immediately (no 300s stall); warm `REF_MOVED` retries once and keeps `vol` usable (`_shared.py:506-568`).
+- **Compat & CI**: Legacy text `WriteError` (`_shared.py:835-841`), absent `update_policy`, import isolation, PEP 420 namespace, and all 634 tests + `ruff`/`ty` pass.
+
+[neon session ses_d62ac8659ffeWRJR64EwlFnWv5 | 173736 in / 46145 out tokens | $1.464 | log /root/.cache/neon/20261222-023702-2291267.jsonl]
+DONE

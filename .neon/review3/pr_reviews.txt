@@ -1,0 +1,210 @@
+=== PR #1 ===
+Title: Add the Hot Load client as baseten.bdn.hotload
+Author: angelamontemayor
+State: closed
+--- issue comments #1 ---
+angelamontemayor: Yes, closing truss#2611 once this merges and deleting the branch.
+--- reviews #1 ---
+cretz (APPROVED): Nothing heavily blocking.
+
+Can we close https://github.com/basetenlabs/truss/pull/2611 and delete its branch?
+stevvooe (APPROVED): A few nits but looks good.
+--- inline comments #1 ---
+cretz [baseten/bdn/hotload/__init__.py:1]: > Hot Load
+
+Is hotload one word or two? If two, would recommend changing package name to `hot_load`, if one, would recommend changing type names to `Hotload`
+cretz [baseten/bdn/_http.py:1]: > shared
+
+Not seeing anything shared here, should we wait before eagerly extracting this?
+cretz [baseten/bdn/hotload/__init__.py:26]: What is the use case for exposing the default here?
+cretz [baseten/bdn/hotload/_client.py:186]: I wonder if this should not be part of the public API at first. Using an idempotency key across invocations can need some more details about how long it guarantees idempotency for among other things. I wonder if we should just make this internal code only at least at first until a need arises for use across invocations.
+cretz [baseten/bdn/hotload/_client.py:209]: Inconsistent on whether public API has docstrings
+cretz [pyproject.toml:18]: 3.10 EOL's next month, in my opinion you can just set min to `3.11` (also means you can use `StrEnum` instead of `str, Enum`)
+stevvooe [baseten/bdn/hotload/_client.py:335]: Should this be list_attachments? Same for get/etc.?
+angelamontemayor [baseten/bdn/hotload/_client.py:335]: Agreed, done: `list_attachments` / `get_attachment`. Kept `attach` / `detach` bare since the sibling names now carry the noun. This also closes the naming question in the description.
+angelamontemayor [baseten/bdn/hotload/_client.py:186]: Agreed and removed from the public API. The daemon only keeps keys in its per-pod journal and we don't state a retention window, so cross-call idempotency isn't something we can promise yet. The client still mints one key per `attach` call and reuses it across that call's own retries.
+angelamontemayor [pyproject.toml:18]: Done: `requires-python >= 3.11`, `AttachmentState` is a `StrEnum`, the `typing-extensions` dependency is gone, and the CI 3.10 leg is now 3.11.
+angelamontemayor [baseten/bdn/_http.py:1]: Fair, I extracted it ahead of the blob routes. Folded into `hotload/` for now; will pull it up when a second consumer lands.
+angelamontemayor [baseten/bdn/hotload/__init__.py:26]: No real use case: `attach` returns `path` and the socket is a constructor default. Both un-exported, `MOUNT_ROOT` deleted.
+angelamontemayor [baseten/bdn/hotload/_client.py:209]: Fixed, every public method and property has one now.
+angelamontemayor [baseten/bdn/hotload/__init__.py:1]: The product name is two words ("Hot Load"), and the daemon, socket, and route prefix are the one-word form (`hotloadd`, `/bdn/hotload.sock`, `/v1/hotload/…`). I kept the module as `hotload` to match the wire surface and the classes as `HotLoad*` to match the product name. Happy to flip to `hot_load` / `Hotload` if you'd rather have one spelling everywhere.
+cretz [baseten/bdn/hotload/__init__.py:1]: Yeah, seems we have an inconsistency here. I'll defer to you on whether you want to pick a side or remain as is.
+=== PR #8 ===
+Title: Add open, read_bytes, and read_text to VolumeClient
+Author: angelamontemayor
+State: open
+--- issue comments #8 ---
+angelamontemayor: Rebased onto main through #6 and #7. Main changed underneath this PR (binary chunkmap chains, sparse files), so two things changed beyond resolving conflicts:
+- `Version.chunks` in `_version.py` now holds main's chunkmap reading, so `pull` and `open()` still share one verified read path.
+- The reader now fills holes in sparse files with zeros without fetching anything. Before, it joined chunks end to end and dropped the holes. A new test, `test_open_reads_holes_as_zeros_without_fetching_them`, covers holes at the start, middle and end of a file, for both chunkmap formats.
+
+angelamontemayor: Thanks @cretz! The executor point is fixed in 2c1611e: the client now makes its pool the first time a pull or open needs one, so a client that never reads starts no threads. A pool you pass in, and `max_concurrency=1`, behave as before.
+
+@stevvooe could you take the behavior pass cretz asked for? Since your last look:
+- `open()` streams with bounded read-ahead; `read_bytes` / `read_text` are kept, as small wrappers over it.
+- Pulls and open files share one client thread pool, and a failed pull cancels and waits for its own tasks before it raises.
+- Holes in sparse files read as zeros, with a test covering both chunkmap formats.
+
+--- reviews #8 ---
+stevvooe (COMMENTED): `open()` with pull and the stream verifying through one `Version` is the right shape, and it answers my question from September. Two blocks. `peek` returns the whole unread chunk, and `readline` calls it once per line, so iterating lines copies the chunk once per line and goes quadratic in lines per chunk. Return `bytes(self._current[:max(size, io.DEFAULT_BUFFER_SIZE)])` and pin it with a test. And the e2e test is still marked unrun in the body, so run it against a multi-chunk file before merge and say so.
+
+On Chad's two threads. Make `VolumeFileReader` an ABC with the two properties and keep the implementation in `_reader.py`, so nothing exported takes internal types. Keep the pool per reader, and have `close()` call `shutdown(wait=True)` so no fetch outlives the reader or the client. And I agree with Chad on `read_bytes` and `read_text`: a method that loads a whole file into memory invites the wrong call on a large one, and `open().read()` is there for the caller who means it. Drop them.
+
+cretz (APPROVED): LGTM from Python structural POV, but would suggest waiting for another approval from someone from behavior POV
+--- inline comments #8 ---
+stevvooe [baseten/bdn/volumes/_client.py:448]: Is there a way to incrementally read a file?
+cretz [baseten/bdn/volumes/__init__.py:56]: Are you sure you want to expose this and not just return `io.BufferedIOBase` to the user (even if we have our own private implementation)? My concern is that we may leak details about our implementation such as the constructor. If it is important to have our extensions like `entry` and `version_ref`, I think we should consider making `VolumeFileReader` an ABC and hide the real subclassed impl w/ its `__init__` lower unless you think there is a real use case for users to construct it.
+cretz [baseten/bdn/volumes/_client.py:448]: The `open` call should do that, and arguably these helpers should not exist. Python users are used to writing the two lines of this method's impl to read a whole file
+cretz [baseten/bdn/volumes/_reader.py:53]: Firstly, I do not think a thread pool is a good idea to create on a per-reader basis. The idea of thread pools are to be shared (and potentially user-configurable and user-providable in case they want to maintain the lifetime or share across clients). At the least, if thread pools are needed, I would create this at the client level (if a user doesn't provide one) and share.
+
+Having said that, are you sure multithreading is really needed? I would expect requesting a chunk of data to be synchronous/inline which is important for code backpressure and predictable error handling.
+angelamontemayor [baseten/bdn/volumes/_client.py:448]: @stevvooe yes, `open()` is the incremental path. It returns a stream you `read(n)` from, and it holds only a bounded number of chunks at a time.
+
+@cretz fair. I kept `read_bytes` / `read_text` because they match `pathlib.Path.read_bytes` / `read_text`, and the CLI's `volume cat`, so a one-shot read is one call. That said, they add nothing `open()` can't do. Happy to drop them if you'd rather keep the surface minimal.
+
+angelamontemayor [baseten/bdn/volumes/__init__.py:56]: Agreed. `version_ref` and `entry` are the reason to have our own type, and the constructor isn't something callers should use. I'll make `VolumeFileReader` an abstract `io.BufferedIOBase` subclass that declares just those two properties. The streaming implementation will move to a private subclass, so its `__init__` stays out of the public API.
+
+angelamontemayor [baseten/bdn/volumes/_reader.py:53]: The read-ahead is there for throughput: each chunk is a separate object GET, so reading inline costs a full round trip per chunk with nothing overlapping. On errors and backpressure: a failed chunk raises from the `read` that reaches it, and the stream closes. Read-ahead is capped at `max_concurrency` chunks and by `max_bytes_in_flight`, so a slow reader holds a few chunks, not an unbounded backlog.
+
+On the pool's lifetime you're right. Per-reader pools are wasteful, and `pull` has the same pattern today (one pool per call). I'll move to one pool owned by the client and shared by `pull` and `open`. A caller can pass their own pool, and `max_concurrency=1` gives plain inline reads.
+
+cretz [baseten/bdn/volumes/_reader.py:53]: Makes sense, yeah I'd accept a pool from the user if you must have it and default to one otherwise (and only close the pool if you created it). If this gets heavily used, I wouldn't be surprised if a `AsyncVolumeFileReader` was requested (though there is still some CPU bound work).
+cretz [baseten/bdn/volumes/_client.py:234]: Should not make an executor for every user of this class when that executor is only used by one call.
+
+Should either lazily make this as needed, or consider moving executor lifetime scope to the `open`/reader instead
+=== PR #14 ===
+Title: Hot Load: document moving an attachment to another version, and wait out a move in flight
+Author: angelamontemayor
+State: closed
+--- issue comments #14 ---
+--- reviews #14 ---
+stevvooe (APPROVED): The docs are right and overdue, and the wait belongs in the client: the daemon's contract is that the same request answers once the move is done, and only the client holds the idempotency key. The request timeout is the right bound. Approved.
+
+One note: the wait can run to almost twice the request timeout, because the deadline is checked before the next request and that request gets the full timeout again. I'll fold this into the per-call deadline in #16, so nothing to change here.
+
+cretz (APPROVED): Reviewed by request, though admittedly have been deferring reviews on this project to others. I am mostly concerned from a user-facing API/library POV, and this doesn't materially change/add anything there, so LGTM
+--- inline comments #14 ---
+=== PR #16 ===
+Title: Hot Load: writable mounts and commit
+Author: stevvooe
+State: closed
+--- issue comments #16 ---
+--- reviews #16 ---
+cretz (APPROVED): Only reviewed from user-facing code/API POV, nothing blocking
+--- inline comments #16 ---
+cretz [baseten/bdn/hotload/_client.py:107]: Pedantic, but IMO if these aliases are used as types on user-facing params, they should also be user facing so that users can reference the types too in their helpers. Would recommend inlining the type or exposing (reasonably qualified/prefixed if needed).
+cretz [baseten/bdn/hotload/_models.py:27]: Pedantic, but might as well use https://docs.python.org/3/library/enum.html#enum.auto
+cretz [README.md:76]: This is now the largest section of README. No strong opinions, but usually would recommend README be very high-level overview and to use docs.baseten.co and/or API docs as more detailed. Also, re API docs, may want to generate and host them somewhere, e.g. here is where Python SDK hosts: https://basetenlabs.github.io/baseten-python/, published via GH action
+stevvooe [baseten/bdn/hotload/_client.py:107]: Done in ed54121c519f96e03268cf6beacbc66e5f86e007. The signatures carry the `Literal` types now, so there is nothing private to reference.
+stevvooe [baseten/bdn/hotload/_models.py:27]: Leaving these spelled out. The values are the daemon's wire strings, and `AttachmentState` next to them is written the same way.
+stevvooe [README.md:76]: Agreed on the direction. Hosted API docs are a separate change, and I will trim this section when they exist.
+kamh04 [baseten/bdn/hotload/_client.py:476]: The last attempt in an attach can be cut off partway through a move. `_attempt_timeout` limits each attempt's read timeout to the time left (with a 1 ms floor in `_remaining`), but the daemon waits on the move itself before it answers SWAP_IN_FLIGHT. A retry that starts a few seconds before the deadline hits the client's read timeout first. Because a POST attach isn't idempotent, the caller gets `HotLoadTimeoutError` with the "may have been abandoned" hint instead of SWAP_IN_FLIGHT, and the daemon sees the client disconnect while the move is still running. In #14 every attempt got the full timeout.
+
+Suggestion: if the time left is shorter than the daemon's in-flight wait, don't send the attempt and raise the last SWAP_IN_FLIGHT. The async loop has the same issue.
+
+Related question: can the daemon answer a DELETE with SWAP_IN_FLIGHT? `_waits_out` needs a deadline, and detach never passes one, so detach now gives up after `max_retries` (about 0.2 s). #14 kept waiting for up to `request_timeout_sec`. If the daemon never does that, ignore this part.
+kamh04 [baseten/bdn/hotload/_client.py:480]: Calls without a deadline (`list_attachments`, `get_attachment`, `detach`) now follow the daemon's `retry_after_sec` or Retry-After for up to `request_timeout_sec` per retry, because `_out_of_time` only bounds calls that have a deadline. If the daemon sends Retry-After: 86400 on a GET, the client sleeps 600 s, retries, and sleeps 600 s again, about 20 minutes for a read whose attempts are bounded at 10 s. `test_the_daemons_wait_is_capped_at_the_request_timeout` currently asserts that detach sleeps the full 600 s.
+
+Suggestion: for calls without a deadline, cap the pause at that call's own timeout (`_LOOKUP_TIMEOUT_SEC` for reads), or give reads and detach a deadline too.
+kamh04 [baseten/bdn/hotload/_client.py:441]: If the mount dies after the POST returns COMMITTING, the GET returns the attachment as `FAILED` with no `write` block. `_commit_outcome` treats a missing `write` as still running, so `commit()` polls for the full timeout (600 s by default) and then raises `HotLoadCommitTimeoutError`. The resume pattern in the README then waits another 600 s. Could the poll check the attachment's `state` and raise right away when it is `FAILED`?
+kamh04 [baseten/bdn/hotload/_client.py:438]: Question: can a second commit start on the same attachment while one is still running, or after one has timed out? Nothing here ties the `write` block to this call's idempotency key. If commit A (tags `[epoch-5]`) times out and commit B (`[epoch-6]`) starts before A is resumed, resuming A with its key could return B's digest and tags. The same could happen with two threads committing at once.
+
+If the daemon rules that out, ignore this. If not, a cheap guard is to check that `committed.tags` includes the requested tags. A stronger one is for the daemon to report which key the `write` block belongs to.
+stevvooe [baseten/bdn/hotload/_client.py:476]: Fixed in 604723a811c3846e777304d53b5be715001f61d5. The daemon answers a move's later asks at once, so the client now asks once a second, and an attempt that times out after that raises the last SWAP_IN_FLIGHT with the timeout as its cause. DELETE never answers SWAP_IN_FLIGHT, so detach is unchanged. I did not hardcode the daemon's wait because it is configurable.
+stevvooe [baseten/bdn/hotload/_client.py:480]: Fixed in 604723a811c3846e777304d53b5be715001f61d5. A pause is capped at the call's own attempt timeout, so a read sleeps at most 10 s. Detach keeps the request timeout as its cap.
+stevvooe [baseten/bdn/hotload/_client.py:441]: Fixed in 604723a811c3846e777304d53b5be715001f61d5. The wait raises `HotLoadCommitError` when the attachment is FAILED with no `write` block, and the error carries the idempotency key.
+stevvooe [baseten/bdn/hotload/_client.py:438]: Confirmed, and it is a daemon defect: a replayed key answers with the mount's latest commit. A second commit during a running one is refused with COMMIT_IN_FLIGHT. As of 604723a811c3846e777304d53b5be715001f61d5 the client raises when the committed tags lack a requested tag. Equal or empty tags still cannot be told apart, and the docs say so. The daemon side is reported separately.
+=== PR #18 ===
+Title: Snapshot: HookServer and AsyncHookServer for GPU snapshot hooks
+Author: kofmangregory
+State: closed
+--- issue comments #18 ---
+linear[bot]: <!-- linear-linkback -->
+<p><a href="https://linear.app/baseten/issue/RUN-2253">RUN-2253</a></p>
+--- reviews #18 ---
+stevvooe (COMMENTED): The two classes read well. `HookServer` for `load()` and `AsyncHookServer` on the caller's loop is the same split the Hot Load clients have, and the tests driving a real socket is the right level.
+
+A few things before the release:
+
+- The protocol goes public here with no version: the routes are `/snapshot/ready`, `/snapshot/pause` and `/snapshot/resume`. Once this is in customer images, the caller can't tell which contract a model speaks. Could these be `/v1/snapshot/…`, the way the Hot Load routes are `/v1/hotload/…`? It would also help to state the compatibility rule in the docstring (unknown route is 404, unknown headers and bodies are ignored).
+- When `SNAPSHOT_SERVER_SOCKET` is unset the SDK logs that snapshots are off and does nothing. Does a truss model with `gpu_snapshot.enabled: true` get that variable today? If not, the README example captures without the hooks, and the log line says snapshots are off when they are on. Either the README names what else is needed, or the message says the socket variable is unset.
+- Could the docs give the time limits for `pause` and `resume`, and say what happens to the container when a hook runs over or raises? A `resume` that reloads weights is the likely first case.
+
+Smaller: `close()` in a forked child waits forever on a loop whose thread doesn't exist there. Remembering the pid in `start()` would cover it. And the title still says `register()`.
+
+stevvooe (APPROVED): All four are in: the versioned routes with the compatibility rule in the docstring, the socket prerequisites in the README, the time limits, and the fork guard on `close()`. Thanks for the table of limits, that is the part a model author will read first.
+--- inline comments #18 ---
+=== PR #22 ===
+Title: Snapshot: run stock vLLM with the snapshot hooks
+Author: kofmangregory
+State: closed
+--- issue comments #22 ---
+kofmangregory: On the gRPC and Rust front end block: fixed in [22b2fcf](https://github.com/basetenlabs/baseten-bdn/pull/22/commits/22b2fcfc4502ca1263414b6d8c497fb83495f8d1). With the hook socket set, `serve()` wraps the serve command that `vllm serve` dispatches to and refuses `--grpc` and `VLLM_USE_RUST_FRONTEND` before vLLM starts a server. It also refuses headless mode, which runs no API server either. The wrapper for vLLM before 0.26 refuses the same three, and on vLLM 0.32 a `--grpc` server stopped with the refusal while a normal one still captured and restored.
+
+--- reviews #22 ---
+stevvooe (COMMENTED): One block, and it mirrors what the SGLang adapter already does. On current vLLM, `vllm serve --grpc` runs `serve_grpc` and returns before a FastAPI app exists, and `VLLM_USE_RUST_FRONTEND` hands serving to the Rust front end. In both cases the endpoint plugin never attaches, so the server listens with no admission gate and no hooks, and `serve()` says nothing. The README promises that a server the hooks cannot serve stops before it listens. Could `serve()` refuse both when the hook socket is set, the way the SGLang adapter refuses gRPC?
+
+I read this from the upstream source at `v0.35.0` and did not run it.
+--- inline comments #22 ---
+xiaoqianliu-dev [baseten/bdn/snapshot/adapters/_vllm.py:158]: Could pooling models with Sentence-Transformers Dense layers take the same kv_cache fallback as the drafter here? With `release="weights,kv_cache"`, level-2 sleep frees the Dense projector, which vLLM loads separately from the main weights (`_load_st_projector`), so `reload_weights` doesn't restore it. We reproduced this with vLLM v0.26.0 and sentence-transformers/LaBSE (pause/resume, no checkpoint): after resume `reload_weights` reported success and all 8 test embeddings came back NaN, with HTTP 200 and no warning. Releasing only kv_cache for these models, with a warning, gave embeddings identical to the cold start (cosine 1.0 on 8/8; n=1, one model, one vLLM version). Since the README shows the weights release in the start script example, the guard seems worth having here.
+xiaoqianliu-dev [baseten/bdn/snapshot/adapters/_engine.py:89]: Question on the unbounded idle wait. The comment says the supervisor's pause deadline ends it, so one long stream or one open realtime WebSocket makes the pause time out instead of failing with a reason. Should the SDK set its own bound below that deadline and raise with the in-flight count, so the logs say why the snapshot was skipped? Either way, a README line about long-lived connections would help.
+xiaoqianliu-dev [baseten/bdn/snapshot/adapters/vllm.py:115]: Below 0.26 without `SNAPSHOT_SERVER_SOCKET`, this still runs `_run_api_server`, not `vllm serve`. That skips what `vllm serve` does before it calls the API server: `--headless`, `--api-server-count`, and the API server count it derives from `--data-parallel-size` (vLLM v0.17.0 `cli/serve.py:53-100`). The docstring says the server "runs as `vllm serve` would" when the socket is unset. Suggest:
+```python
+if not hooked:
+    _run_vllm_serve(args)
+    return
+```
+before the version branch, so the only time `_run_api_server` runs is when the hooks need it.
+kofmangregory [baseten/bdn/snapshot/adapters/_vllm.py:158]: Good catch, fixed in [071e0d4](https://github.com/basetenlabs/baseten-bdn/commit/071e0d45f0942ed1d9c95223976efb2b60a1d0e3): a pooling model with Sentence-Transformers Dense layers now keeps its weights with a warning, the same as a draft model, using vLLM's own `try_get_dense_modules` to find them. Checked on vLLM 0.32 with LaBSE: the warning fired, and the embeddings after a restore matched the ones before it, with no NaN.
+kofmangregory [baseten/bdn/snapshot/adapters/_engine.py:89]: I'd rather not copy the supervisor's deadline into the SDK, since it can change without it, so in [071e0d4](https://github.com/basetenlabs/baseten-bdn/commit/071e0d45f0942ed1d9c95223976efb2b60a1d0e3) the wait now logs how many requests are still running when it starts and every 10 s. The README also says a long stream or an open realtime connection holds the pause and can cost the snapshot.
+kofmangregory [baseten/bdn/snapshot/adapters/vllm.py:115]: Done in [071e0d4](https://github.com/basetenlabs/baseten-bdn/commit/071e0d45f0942ed1d9c95223976efb2b60a1d0e3) as you suggested: without the socket, `serve()` runs `vllm serve` on every version, and the API server wrapper only runs with the hooks.
+=== PR #24 ===
+Title: feat: Add Hot Load update policy support
+Author: yunzou-baseten
+State: closed
+--- issue comments #24 ---
+yunzou-baseten: Thanks, @stevvooe—that’s a good idea. I’ll handle this in a follow-up: have the daemon report the effective policy in attachment responses, then let the SDK verify explicit `watch` requests. If an older daemon omits the field, the SDK can report that watching wasn’t confirmed while preserving existing behavior for callers that leave the policy unset.
+
+In response to [the review](https://github.com/basetenlabs/baseten-bdn/pull/24#pullrequestreview-6343955021).
+
+--- reviews #24 ---
+copilot-pull-request-reviewer[bot] (COMMENTED): <!-- ccr-overview-v2 -->
+
+### 🟢 Approval recommended
+
+No active review issues are reported for the optional Hot Load update-policy change.
+
+**No open issues** 🎉
+
+<details>
+<summary><strong>What changed in this PR</strong></summary>
+
+Adds optional Hot Load update policies to synchronous and asynchronous clients while preserving existing behavior when unset.
+
+**Changes:**
+- Supports `"pinned"` and `"watch"`, with shared validation and request serialization.
+- Documents automatic updates, attachment metadata, and disabling watching.
+- Adds tests for compatibility, policy handling, retries, and server errors.
+
+| File | Description |
+| ---- | ----------- |
+| `tests/​test_hotload.py` | Tests update-policy behavior across both clients. |
+| `README.md` | Documents watching and attachment metadata semantics. |
+| `baseten/​bdn/​hotload/​_client.py` | Adds policy parameters, validation, and serialization. |
+</details>
+
+<sub>Review effort: Balanced</sub>
+stevvooe (APPROVED): Approving. The argument, its values and the validation line up with what the daemon accepts, and omitting the field when unset keeps existing callers unchanged.
+
+One question for a follow-up, since it needs a daemon change first: a daemon that predates `update_policy` ignores the field, so `attach(..., update_policy="watch")` comes back as an ordinary pinned attachment and the caller cannot tell. Should the attachment report its policy, so the client can raise when it asked for `watch` and did not get it?
+
+--- inline comments #24 ---
+=== PR #30 ===
+Title: feat: Verify effective Hot Load watch policies
+Author: yunzou-baseten
+State: closed
+--- issue comments #30 ---
+--- reviews #30 ---
+stevvooe (APPROVED): Approving. A warning is the right weight here: the attachment is usable, and the caller can read `update_policy` to decide what to do.
+
+--- inline comments #30 ---
