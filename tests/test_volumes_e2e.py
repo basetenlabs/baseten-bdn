@@ -177,7 +177,6 @@ def test_reads_match_a_pull_of_the_same_file(
         volumes.pull(file_ref, dest, strip_prefix=True)
         pulled = (dest / entry.path.rsplit("/", 1)[-1]).read_bytes()
 
-        assert volumes.read_bytes(file_ref) == pulled
         with volumes.open(file_ref) as source:
             assert source.version_ref == flat.version_ref
             streamed = b"".join(iter(lambda: source.read(1 << 20), b""))

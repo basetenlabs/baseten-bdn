@@ -128,7 +128,8 @@ class _StreamingReader(VolumeFileReader):
         self._check_open()
         if not self._current:
             self._next_chunk()
-        return bytes(self._current)
+        # Capped, since readline peeks once per line and a whole chunk per line is quadratic.
+        return bytes(self._current[: max(size, io.DEFAULT_BUFFER_SIZE)])
 
     def close(self) -> None:
         if not self.closed:

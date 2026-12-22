@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
 import shutil
@@ -2208,7 +2209,7 @@ def test_one_client_pool_serves_every_pull_and_open_file(tmp_path: Path) -> None
     volumes.pull(REF, tmp_path / "a")
     pool = volumes._executor
     assert pool is not None
-    assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
+    assert read_file(volumes, f"{REF}/adapter/weights.bin") == WEIGHTS
     volumes.pull(REF, tmp_path / "b")
 
     assert volumes._executor is pool, "pulls and open files share the client's pool"
@@ -2249,7 +2250,7 @@ def test_a_caller_pool_does_the_reads_and_outlives_the_client(
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="caller") as pool:
         volumes = services.client(executor_override=pool)
         volumes.pull(REF, tmp_path / "out")
-        assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
+        assert read_file(volumes, f"{REF}/adapter/weights.bin") == WEIGHTS
         volumes.close()
         assert pool.submit(lambda: 1).result() == 1, "the client leaves it running"
 
@@ -2306,15 +2307,14 @@ def test_a_failed_pull_settles_its_tasks_before_it_raises(
     assert not (tmp_path / "out").exists()
 
 
-def test_read_bytes_and_text_return_one_verified_file_from_one_pinned_version() -> None:
+def test_open_reads_one_verified_file_from_one_pinned_version() -> None:
     services = FakeServices(build_volume(sample_tree()))
     volumes = services.client()
 
-    assert volumes.read_bytes(f"{REF}/adapter/config.json") == b'{"r": 16}\n'
-    assert volumes.read_text(f"{REF}/adapter/config.json") == '{"r": 16}\n'
-    assert volumes.read_bytes(f"{REF}/adapter/weights.bin") == WEIGHTS
-    assert volumes.read_bytes(f"{REF}/adapter/hardlink-b") == b"shared inode\n"
-    assert len(services.resolve_requests()) == 4, "each read resolves once"
+    assert read_file(volumes, f"{REF}/adapter/config.json") == b'{"r": 16}\n'
+    assert read_file(volumes, f"{REF}/adapter/weights.bin") == WEIGHTS
+    assert read_file(volumes, f"{REF}/adapter/hardlink-b") == b"shared inode\n"
+    assert len(services.resolve_requests()) == 3, "each open resolves once"
 
     with volumes.open(f"{REF}/adapter/config.json") as source:
         assert source.version_ref == pinned(services)
@@ -2323,14 +2323,9 @@ def test_read_bytes_and_text_return_one_verified_file_from_one_pinned_version() 
         assert source.readable() and not source.seekable()
 
 
-def test_read_text_honors_encoding_and_errors() -> None:
-    services = FakeServices(build_volume({"latin.txt": File("café".encode("latin-1"))}))
-    volumes = services.client()
-
-    assert volumes.read_text(f"{REF}/latin.txt", encoding="latin-1") == "café"
-    assert volumes.read_text(f"{REF}/latin.txt", errors="replace") == "caf�"
-    with pytest.raises(UnicodeDecodeError):
-        volumes.read_text(f"{REF}/latin.txt")
+def read_file(volumes: VolumeClient, ref: str) -> bytes:
+    with volumes.open(ref) as source:
+        return source.read()
 
 
 def test_open_streams_a_multi_chunk_file_in_order() -> None:
@@ -2364,6 +2359,23 @@ def test_open_supports_readinto_read1_and_readline_across_chunks() -> None:
         assert source.readline() == b"ine 2\n"
 
 
+def test_peek_returns_at_most_a_buffer_so_readline_stays_linear() -> None:
+    # One chunk of three buffers, since DEFAULT_BUFFER_SIZE varies across Python versions.
+    lines = [f"{n:07}\n".encode() for n in range(3 * io.DEFAULT_BUFFER_SIZE // 8)]
+    text = b"".join(lines)
+    services = FakeServices(build_volume({"log.txt": File(text, chunk_size=len(text))}))
+
+    with services.client().open(f"{REF}/log.txt") as source:
+        assert isinstance(source, _StreamingReader)
+        assert source.peek() == text[: io.DEFAULT_BUFFER_SIZE]
+        assert (
+            source.peek(io.DEFAULT_BUFFER_SIZE * 2)
+            == text[: io.DEFAULT_BUFFER_SIZE * 2]
+        )
+        assert source.tell() == 0, "peek consumes nothing"
+        assert list(source) == lines
+
+
 def test_open_bounds_the_chunks_it_fetches_ahead() -> None:
     services = FakeServices(build_volume(sample_tree()))
 
@@ -2395,7 +2407,7 @@ def test_closing_a_stream_early_stops_fetching_and_keeps_the_client() -> None:
     assert chunk_requests(services) <= 3, "chunks past the window are never read"
     with pytest.raises(ValueError, match="closed"):
         source.read()
-    assert volumes.read_bytes(f"{REF}/adapter/config.json") == b'{"r": 16}\n'
+    assert read_file(volumes, f"{REF}/adapter/config.json") == b'{"r": 16}\n'
 
 
 def test_a_corrupt_chunk_raises_before_any_of_its_bytes_are_returned() -> None:
@@ -2411,7 +2423,7 @@ def test_a_corrupt_chunk_raises_before_any_of_its_bytes_are_returned() -> None:
     assert source.closed, "a failed stream closes itself"
 
     with pytest.raises(VolumeIntegrityError):
-        services.client().read_bytes(f"{REF}/adapter/weights.bin")
+        read_file(services.client(), f"{REF}/adapter/weights.bin")
 
 
 @pytest.mark.parametrize("binary", [False, True], ids=["jsonl", "binary"])
@@ -2433,7 +2445,7 @@ def test_open_reads_holes_as_zeros_without_fetching_them(
     services = FakeServices(build_volume(tree))
     volumes = services.client()
 
-    assert volumes.read_bytes(f"{REF}/s.bin") == data
+    assert read_file(volumes, f"{REF}/s.bin") == data
     assert chunk_requests(services) == sum(
         1 for start in range(0, len(data), 1000) if any(data[start : start + 1000])
     )
@@ -2446,7 +2458,7 @@ def test_open_reads_holes_as_zeros_without_fetching_them(
 
 def test_empty_files_read_without_an_object_read() -> None:
     services = FakeServices(build_volume(sample_tree()))
-    assert services.client().read_bytes(f"{REF}/adapter/empty.marker") == b""
+    assert read_file(services.client(), f"{REF}/adapter/empty.marker") == b""
     assert chunk_requests(services) == 0
 
 
@@ -2462,9 +2474,9 @@ def test_open_follows_symlinks_inside_the_version() -> None:
     )
     volumes = services.client()
 
-    assert volumes.read_bytes(f"{REF}/adapter/latest") == WEIGHTS
-    assert volumes.read_bytes(f"{REF}/adapter/abs") == b'{"r": 16}\n'
-    assert volumes.read_bytes(f"{REF}/alias/note.txt") == b"read-only dir child\n"
+    assert read_file(volumes, f"{REF}/adapter/latest") == WEIGHTS
+    assert read_file(volumes, f"{REF}/adapter/abs") == b'{"r": 16}\n'
+    assert read_file(volumes, f"{REF}/alias/note.txt") == b"read-only dir child\n"
     with volumes.open(f"{REF}/chain") as source:
         assert source.entry.path == "/adapter/weights.bin"
         assert source.read() == WEIGHTS
@@ -2518,7 +2530,7 @@ def test_open_refuses_what_is_not_one_file(
 def test_open_needs_a_path_to_a_file(ref: str) -> None:
     services = FakeServices(build_volume(sample_tree()))
     with pytest.raises(VolumeRefError, match="names no file|names a namespace"):
-        services.client().read_bytes(ref)
+        read_file(services.client(), ref)
     assert services.requests == []
 
 

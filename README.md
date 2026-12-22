@@ -81,14 +81,14 @@ volumes.pull(ref, "./existing", overwrite=True)  # in place, others left alone
 
 ### Reading one file
 
-`read_bytes()` and `read_text()` return one file's verified content without
-writing anything to disk. `open()` streams it instead, fetching chunks ahead of
-the reader in bounded memory, and suits files too large to hold. The ref's
-path must name a file, or a symlink that leads to one inside the version.
+`open()` streams one file's verified content without writing anything to
+disk, fetching chunks ahead of the reader in bounded memory. The ref's path
+must name a file, or a symlink that leads to one inside the version.
 
 ```python
 with VolumeClient(api_key="...") as volumes:
-    config = json.loads(volumes.read_text("bdn:team/model:production/config.json"))
+    with volumes.open("bdn:team/model:production/config.json") as source:
+        config = json.load(source)
 
     with volumes.open("bdn:team/model:production/model.safetensors") as source:
         print(source.version_ref, source.entry.size)

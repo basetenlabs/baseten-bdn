@@ -445,24 +445,6 @@ class VolumeClient:
             max_bytes_in_flight=self._options.max_bytes_in_flight,
         )
 
-    def read_bytes(self, ref: str | VolumeRef) -> bytes:
-        """The whole verified content of the file ``ref`` names, held in memory.
-
-        Raises what :meth:`open` and reading do.
-        """
-        with self.open(ref) as source:
-            return source.read()
-
-    def read_text(
-        self, ref: str | VolumeRef, *, encoding: str = "utf-8", errors: str = "strict"
-    ) -> str:
-        """The file ``ref`` names, verified and then decoded with ``encoding`` and ``errors``.
-
-        Raises what :meth:`read_bytes` does, and :class:`UnicodeDecodeError`
-        when the bytes do not decode under ``errors="strict"``.
-        """
-        return self.read_bytes(ref).decode(encoding, errors)
-
     def pull(
         self,
         ref: str | VolumeRef,
