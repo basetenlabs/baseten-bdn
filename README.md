@@ -334,6 +334,26 @@ with snapshot.HookServer(
 Start the hook server before the model server: once the health check passes,
 Baseten waits only 30 seconds for the hooks before it captures without them.
 
+A model that must not take requests before the capture, such as one that
+registers with a router, holds the capture and waits for `serving()` on an
+`AsyncHookServer` before it registers:
+
+```python
+async with snapshot.AsyncHookServer(
+    pause=release_kv_cache, resume=restore_kv_cache, hold_capture=True
+) as hooks:
+    engine = await load_engine()
+    hooks.ready_for_capture()
+    await hooks.serving()
+    await register_with_router(engine)
+```
+
+`serving()` returns after `resume`, in the captured container and in every
+container restored from it, and also when another replica takes the capture
+and this one is never paused. Without GPU snapshots it returns at once. If no
+capture began within the 10 minutes below, it returns then and the hook server
+refuses any later capture.
+
 Baseten bounds each step:
 
 | Step | Limit | Past the limit |

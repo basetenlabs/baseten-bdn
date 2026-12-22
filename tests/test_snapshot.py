@@ -270,6 +270,135 @@ async def test_async_hold_capture_holds_ready(socket_path: str) -> None:
     assert status == 204
 
 
+async def noop() -> None:
+    pass
+
+
+async def post(socket_path: str, route: str) -> tuple[int, bytes]:
+    return await asyncio.to_thread(call, socket_path, "POST", route)
+
+
+async def ready(socket_path: str) -> tuple[int, bytes]:
+    return await asyncio.to_thread(call, socket_path, "GET", "/v1/snapshot/ready")
+
+
+async def assert_waits(task: asyncio.Task[None]) -> None:
+    await asyncio.sleep(0.2)
+    assert not task.done()
+
+
+@pytest.mark.usefixtures("no_socket")
+async def test_serving_returns_at_once_without_a_socket() -> None:
+    async with snapshot.AsyncHookServer(pause=noop, resume=noop) as hooks:
+        await asyncio.wait_for(hooks.serving(), 1)
+
+
+async def test_serving_needs_start() -> None:
+    with pytest.raises(snapshot.SnapshotError, match="before start"):
+        await snapshot.AsyncHookServer(pause=noop, resume=noop).serving()
+
+
+@unix_only
+async def test_serving_waits_for_the_resume_after_a_capture(socket_path: str) -> None:
+    calls = []
+
+    async def pause() -> None:
+        calls.append("pause")
+
+    async def resume() -> None:
+        calls.append("resume")
+
+    async with snapshot.AsyncHookServer(
+        pause=pause, resume=resume, hold_capture=True
+    ) as hooks:
+        serving = asyncio.create_task(hooks.serving())
+        hooks.ready_for_capture()
+        assert (await ready(socket_path))[0] == 204
+        assert (await post(socket_path, "/v1/snapshot/pause"))[0] == 204
+        await assert_waits(serving)
+        assert (await post(socket_path, "/v1/snapshot/resume"))[0] == 204
+        await asyncio.wait_for(serving, 5)
+
+    assert calls == ["pause", "resume"]
+
+
+@unix_only
+async def test_serving_returns_when_another_replica_takes_the_capture(
+    socket_path: str,
+) -> None:
+    # The supervisor resumes this replica without pausing it, so the resume
+    # hook is skipped, and serving() still returns.
+    async with snapshot.AsyncHookServer(
+        pause=noop, resume=noop, hold_capture=True
+    ) as hooks:
+        serving = asyncio.create_task(hooks.serving())
+        hooks.ready_for_capture()
+        assert (await ready(socket_path))[0] == 204
+        await assert_waits(serving)
+        assert (await post(socket_path, "/v1/snapshot/resume"))[0] == 204
+        await asyncio.wait_for(serving, 5)
+
+
+@unix_only
+async def test_serving_after_the_ready_deadline_refuses_a_later_capture(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_READY_TIMEOUT_SECS", "0")
+    async with snapshot.AsyncHookServer(
+        pause=noop, resume=noop, hold_capture=True
+    ) as hooks:
+        await asyncio.wait_for(hooks.serving(), 5)
+        hooks.ready_for_capture()
+        status, body = await ready(socket_path)
+        assert status == 500
+        assert b"ready deadline passed" in body
+        status, body = await post(socket_path, "/v1/snapshot/pause")
+
+    assert status == 500
+    assert b"pause after resume" in body
+
+
+@unix_only
+async def test_serving_after_the_ready_deadline_does_not_wait_for_a_pause_after_ready(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A supervisor that gave up before ready was answered never sends a pause.
+    monkeypatch.setenv("SNAPSHOT_READY_TIMEOUT_SECS", "0")
+    async with snapshot.AsyncHookServer(pause=noop, resume=noop) as hooks:
+        assert (await ready(socket_path))[0] == 204
+        await asyncio.wait_for(hooks.serving(), 5)
+        status, body = await post(socket_path, "/v1/snapshot/pause")
+
+    assert status == 500
+    assert b"pause after resume" in body
+
+
+@unix_only
+async def test_serving_past_the_ready_deadline_waits_for_a_capture_under_way(
+    socket_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_READY_TIMEOUT_SECS", "0")
+    async with snapshot.AsyncHookServer(pause=noop, resume=noop) as hooks:
+        assert (await ready(socket_path))[0] == 204
+        assert (await post(socket_path, "/v1/snapshot/pause"))[0] == 204
+        serving = asyncio.create_task(hooks.serving())
+        await assert_waits(serving)
+        assert (await post(socket_path, "/v1/snapshot/resume"))[0] == 204
+        await asyncio.wait_for(serving, 5)
+
+
+@unix_only
+async def test_serving_raises_after_a_failed_hook(socket_path: str) -> None:
+    async def pause() -> None:
+        raise RuntimeError("no memory to free")
+
+    async with snapshot.AsyncHookServer(pause=pause, resume=noop) as hooks:
+        serving = asyncio.create_task(hooks.serving())
+        assert (await post(socket_path, "/v1/snapshot/pause"))[0] == 500
+        with pytest.raises(snapshot.SnapshotError, match="pause raised"):
+            await asyncio.wait_for(serving, 5)
+
+
 @unix_only
 def test_a_second_server_on_the_socket_fails(socket_path: str) -> None:
     recorder = Recorder()
