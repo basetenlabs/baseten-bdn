@@ -27,6 +27,7 @@ from baseten.bdn.hotload._models import (
     WriteState,
     WriteStatus,
 )
+from baseten.bdn.hotload._shared import SharedVolume
 
 __all__ = [
     "AsyncHotLoadClient",
@@ -43,6 +44,7 @@ __all__ = [
     "HotLoadError",
     "HotLoadProtocolError",
     "HotLoadTimeoutError",
+    "SharedVolume",
     "VolumeAttachment",
     "WriteError",
     "WriteState",

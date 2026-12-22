@@ -7,6 +7,7 @@ import sys
 import tempfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -87,3 +88,16 @@ def hook_socket(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     monkeypatch.delenv("SNAPSHOT_STARTUP_TARGET", raising=False)
     yield path
     shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture
+def hotload_socket() -> Iterator[Path]:
+    """Short Unix socket path in a directory of its own, for Hot Load tests."""
+    if sys.platform == "win32":
+        pytest.skip("Unix sockets require POSIX")
+    # Short, because macOS holds 104 bytes in a Unix socket path.
+    directory = tempfile.mkdtemp(prefix="bdn-hl-", dir="/tmp")
+    try:
+        yield Path(directory) / "hl.sock"
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)

@@ -260,6 +260,44 @@ Read and writable attachments differ in these ways:
 - Read attachments of one version share a mount on the node. Each writable
   attachment has a mount of its own.
 
+### Shared cache volumes
+
+When many replicas share one writable cache volume (such as compiled artifacts
+or tuned kernel configs), `SharedVolume` wraps the multi-writer lifecycle on
+top of `HotLoadClient`. It falls back to a read-only mount when write access is
+refused or another writer holds the claim, retries once on `REF_MOVED` during
+`commit`, and detaches an owned mount on `close`. See the `SharedVolume`
+docstrings for reuse, ownership, and retry details.
+
+```python
+from pathlib import Path
+from baseten.bdn.hotload import HotLoadClient, SharedVolume
+
+with HotLoadClient() as hotload:
+    volume = SharedVolume.open(
+        hotload,
+        "bdn:cache/kernels:v1",
+        target="kernels",
+        tag="v1",
+        timeout_sec=30.0,
+        fail_open=True,
+    )
+    if volume is not None:
+        with volume:
+            load_cached_configs(volume.path)
+            if volume.writable:
+                new_configs = tune_missing_kernels(volume.path)
+
+                def apply(mount: Path) -> bool:
+                    return write_missing_configs(mount, new_configs)
+
+                volume.commit(apply, timeout_sec=60.0)
+```
+
+By default (`fail_open=False`), Hot Load errors raise; pass `fail_open=True` to
+log a warning and return `None` instead so cache unavailability does not block
+startup.
+
 ## GPU snapshot hooks
 
 GPU snapshots are turned on with `runtime.gpu_snapshot.enabled: true` in the
