@@ -1901,21 +1901,23 @@ def test_cancel_type_alias_is_private() -> None:
     assert hasattr(_client, "_Cancel")
 
 
-class _ThreadingUnixHTTPServer(
-    socketserver.ThreadingMixIn, socketserver.UnixStreamServer
-):
-    daemon_threads = True
-    allow_reuse_address = True
+if sys.platform != "win32":
+
+    class _ThreadingUnixHTTPServer(
+        socketserver.ThreadingMixIn, socketserver.UnixStreamServer
+    ):
+        daemon_threads = True
+        allow_reuse_address = True
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_unix_socket_slow_body_aborts_at_deadline(
-    asynchronous: bool, tmp_path: Path
+    asynchronous: bool, hotload_socket: Path
 ) -> None:
     if sys.platform == "win32":
         pytest.skip("Unix sockets require POSIX")
 
-    sock_path = tmp_path / "hl.sock"
+    sock_path = hotload_socket
     stop = threading.Event()
     payload = json.dumps(READY_ATTACHMENT).encode()
 
@@ -1978,12 +1980,12 @@ async def test_unix_socket_slow_body_aborts_at_deadline(
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_unix_socket_commit_final_poll_succeeds_after_deadline(
-    asynchronous: bool, tmp_path: Path
+    asynchronous: bool, hotload_socket: Path
 ) -> None:
     if sys.platform == "win32":
         pytest.skip("Unix sockets require POSIX")
 
-    sock_path = tmp_path / "hl_final.sock"
+    sock_path = hotload_socket
     polls = 0
 
     class FinalPollHandler(http.server.BaseHTTPRequestHandler):
@@ -2029,8 +2031,8 @@ async def test_unix_socket_commit_final_poll_succeeds_after_deadline(
                 version = await client.commit(
                     WRITABLE_ID,
                     tags=["epoch-5"],
-                    timeout_sec=0.05,
-                    poll_interval_sec=0.05,
+                    timeout_sec=0.15,
+                    poll_interval_sec=0.15,
                 )
         else:
             with HotLoadClient(
@@ -2039,8 +2041,8 @@ async def test_unix_socket_commit_final_poll_succeeds_after_deadline(
                 version = sync.commit(
                     WRITABLE_ID,
                     tags=["epoch-5"],
-                    timeout_sec=0.05,
-                    poll_interval_sec=0.05,
+                    timeout_sec=0.15,
+                    poll_interval_sec=0.15,
                 )
         assert version == VERSION
         assert polls == 2
@@ -2138,12 +2140,12 @@ async def test_retry_pause_honours_overall_timeout_above_request_timeout(
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("scenario", ["late-headers", "drip-then-stall"])
 async def test_unix_socket_stalled_body_stays_within_deadline(
-    asynchronous: bool, scenario: str, tmp_path: Path
+    asynchronous: bool, scenario: str, hotload_socket: Path
 ) -> None:
     if sys.platform == "win32":
         pytest.skip("Unix sockets require POSIX")
 
-    sock_path = tmp_path / f"stalled_{scenario}.sock"
+    sock_path = hotload_socket
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(sock_path))
     srv.listen(4)

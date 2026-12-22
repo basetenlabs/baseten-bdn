@@ -1729,18 +1729,22 @@ def test_open_repin_unconfirmed_watch_warns_at_caller() -> None:
     assert caught[0].lineno == open_line
 
 
-class _ThreadingUnixHTTPServer(
-    socketserver.ThreadingMixIn, socketserver.UnixStreamServer
-):
-    daemon_threads = True
-    allow_reuse_address = True
+if sys.platform != "win32":
+
+    class _ThreadingUnixHTTPServer(
+        socketserver.ThreadingMixIn, socketserver.UnixStreamServer
+    ):
+        daemon_threads = True
+        allow_reuse_address = True
 
 
-def test_unix_socket_shared_volume_round_trip(tmp_path: Path) -> None:
+def test_unix_socket_shared_volume_round_trip(
+    hotload_socket: Path, tmp_path: Path
+) -> None:
     if sys.platform == "win32":
         pytest.skip("Unix sockets require POSIX")
 
-    sock_path = tmp_path / "hl.sock"
+    sock_path = hotload_socket
     mount_dir = tmp_path / "mount"
     mount_dir.mkdir()
     att = {**WRITABLE_ATTACHMENT, "path": str(mount_dir)}
@@ -2494,11 +2498,13 @@ def test_open_source_unsupported_falls_back_to_read_only_without_retrying(
 
 
 @pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
-def test_close_in_forked_child_does_not_detach_parents_mount(tmp_path: Path) -> None:
+def test_close_in_forked_child_does_not_detach_parents_mount(
+    hotload_socket: Path,
+) -> None:
     if sys.platform == "win32":
         pytest.skip("Unix sockets and os.fork require POSIX")
 
-    sock_path = tmp_path / "hl_fork.sock"
+    sock_path = hotload_socket
     detached: list[str] = []
 
     class ForkHandler(http.server.BaseHTTPRequestHandler):
